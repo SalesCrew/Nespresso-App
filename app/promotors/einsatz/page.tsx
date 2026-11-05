@@ -62,6 +62,9 @@ import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 import { Textarea } from "@/components/ui/textarea"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import HistoricalCheckoutDialog from "@/components/assignment/HistoricalCheckoutDialog"
+import { isUnfinishedVisit, nextRequiredPhotoStep, visitWallClockNow } from "@/lib/einsatz/visitWorkflow"
 
 // Mock data for today's assignment
 const getFutureDate = (days: number): Date => {
@@ -76,8 +79,26 @@ const assignmentSelectionMock: any[] = [];
 // No mock data - only real assignments from API
 const replacementAssignmentsMock: any[] = [];
 
+type VisitPhotos = { [key: string]: string | null; foto_maschine: string | null; foto_kapsellade: string | null; foto_pos_gesamt: string | null; foto_extra: string | null };
+type CheckoutTarget = { assignment: any; photos: VisitPhotos; historical: boolean; endTime?: string; reason?: string; minutesEarly?: number };
+
 export default function EinsatzPage() {
   const router = useRouter();
+  const currentVisitRef = useRef<any>(null);
+  const selectedVisitRef = useRef<string | null>(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('visit'));
+  const loadVersionRef = useRef(0);
+  const operationRef = useRef(false);
+  const checkoutTargetRef = useRef<CheckoutTarget | null>(null);
+  const [unfinishedVisits, setUnfinishedVisits] = useState<any[]>([]);
+  const [scheduledVisit, setScheduledVisit] = useState<any>(null);
+  const [visitLoadError, setVisitLoadError] = useState('');
+  const [showHistoricalCheckout, setShowHistoricalCheckout] = useState(false);
+  const [completedVisit, setCompletedVisit] = useState<any>(null);
+  const syncVisitUrl = (id: string | null) => {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set('visit', id); else url.searchParams.delete('visit');
+    window.history.replaceState(null, '', url);
+  };
   const [showMapsModal, setShowMapsModal] = useState(false);
   const [selectedAddress, setSelectedAddress] = useState("");
   const [showDetailsModal, setShowDetailsModal] = useState(false);
@@ -85,8 +106,6 @@ export default function EinsatzPage() {
 
   const [einsatzStatus, setEinsatzStatus] = useState<"idle" | "started" | "completed">("idle");
   const [remainingTime, setRemainingTime] = useState(0); // in seconds
-  const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const assignmentEndDateRef = useRef<Date | null>(null); // To store the specific end date of the current/last assignment
 
   const [isSwiped, setIsSwiped] = useState(false); // New state for swipe toggle
   
@@ -97,7 +116,6 @@ export default function EinsatzPage() {
   const swipeContainerRef = useRef<HTMLDivElement>(null);
   const swipeButtonRef = useRef<HTMLDivElement>(null);
 
-  const [lastCompletedAssignmentDate, setLastCompletedAssignmentDate] = useState<Date | null>(null);
 
   // Early start functionality
   const [showEarlyStartModal, setShowEarlyStartModal] = useState(false);
@@ -146,6 +164,7 @@ export default function EinsatzPage() {
       const response = await fetch(`/api/assignments/promotor-notes?assignment_id=${assignmentId}`);
       if (response.ok) {
         const data = await response.json();
+        if (currentVisitRef.current?.id !== assignmentId) return;
         if (data.note) {
           setCurrentAssignmentNote(data.note.note);
           setCurrentNoteAssignmentId(assignmentId);
@@ -156,6 +175,7 @@ export default function EinsatzPage() {
       }
     } catch (error) {
       console.error('Error loading promotor note:', error);
+      if (currentVisitRef.current?.id !== assignmentId) return;
       setCurrentAssignmentNote('');
       setCurrentNoteAssignmentId(null);
     }
@@ -209,12 +229,7 @@ export default function EinsatzPage() {
   // Photo upload states
   const [showPhotoUploadModal, setShowPhotoUploadModal] = useState(false);
   const [photoUploadStep, setPhotoUploadStep] = useState<1 | 2 | 3 | 4>(1);
-  const [uploadedPhotos, setUploadedPhotos] = useState<{
-    foto_maschine: string | null;
-    foto_kapsellade: string | null;
-    foto_pos_gesamt: string | null;
-    foto_extra: string | null; // optional 4th photo
-  }>({
+  const [uploadedPhotos, setUploadedPhotos] = useState<VisitPhotos>({
     foto_maschine: null,
     foto_kapsellade: null,
     foto_pos_gesamt: null,
@@ -440,100 +455,52 @@ const loadProcessState = async () => {
     }
   };
   
-  // Load assignment tracking data for persistent status
-  const loadAssignmentTracking = async (assignmentId: string) => {
+  const loadNextAssignment = async () => {
+    if (checkoutTargetRef.current || operationRef.current) return;
+    const version = ++loadVersionRef.current;
+    const requested = selectedVisitRef.current;
+    if (!currentVisitRef.current) setNextAssignmentLoading(true);
     try {
-      const res = await fetch('/api/me/assignment-tracking', { cache: 'no-store', credentials: 'include' });
-      if (res.ok) {
-        const data = await res.json();
-        const assignments = data.assignments || [];
-        const tracking = assignments.find((a: any) => a.assignment_id === assignmentId);
-        setTrackingData(tracking || null);
-        setUploadedPhotos({
-          foto_maschine: tracking?.foto_maschine_url || null,
-          foto_kapsellade: tracking?.foto_kapsellade_url || null,
-          foto_pos_gesamt: tracking?.foto_pos_gesamt_url || null,
-          foto_extra: tracking?.foto_extra_url || null,
-        });
-        
-        // Set persistent status based on tracking data
-        if (tracking) {
-          // Check if tracking data is from today (reset if it's from yesterday)
-          const trackingDate = tracking.actual_start_time ? new Date(tracking.actual_start_time) : null;
-          const isTrackingFromToday = trackingDate ? isDateToday(trackingDate) : true; // Allow if no timestamp yet
-          
-          if (!isTrackingFromToday) {
-            // Tracking data is from previous day - reset to idle for new day
-            setEinsatzStatus("idle");
-            setIsSwiped(false);
-          } else if (tracking.actual_start_time && tracking.actual_end_time) {
-            // Both start and end times exist - completed
-            setEinsatzStatus("completed");
-            setIsSwiped(true);
-            setLastCompletedAssignmentDate(new Date()); // Set completion date for UI logic
-          } else if (tracking.actual_start_time && !tracking.actual_end_time) {
-            // Only start time exists - active/started
-            setEinsatzStatus("started");
-            setIsSwiped(true);
-          } else {
-            // No start time - idle
-            setEinsatzStatus("idle");
-            setIsSwiped(false);
-          }
-        }
-      } else {
-        const errorText = await res.text().catch(() => 'No error text');
-        console.error('[loadAssignmentTracking] Failed to fetch tracking data:', res.status, errorText);
+      const query = requested ? `?assignment_id=${encodeURIComponent(requested)}` : '';
+      const response = await fetch(`/api/me/next-assignment${query}`, { cache: 'no-store', credentials: 'include' });
+      if (response.status === 404 && requested) {
+        selectedVisitRef.current = null; syncVisitUrl(null); return loadNextAssignment();
       }
-    } catch (e) {
-      console.error('[loadAssignmentTracking] Exception:', e);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Die Einsätze konnten nicht geladen werden.');
+      if (version !== loadVersionRef.current || requested !== selectedVisitRef.current || checkoutTargetRef.current || operationRef.current) return;
+      const assignment = data.assignment || null;
+      const tracking = data.tracking || null;
+      const changed = currentVisitRef.current?.id !== assignment?.id;
+      currentVisitRef.current = assignment;
+      selectedVisitRef.current = assignment?.id || null;
+      syncVisitUrl(selectedVisitRef.current);
+      setNextAssignment(assignment);
+      setTrackingData(tracking);
+      setUploadedPhotos({ foto_maschine: tracking?.foto_maschine_url || null,
+        foto_kapsellade: tracking?.foto_kapsellade_url || null, foto_pos_gesamt: tracking?.foto_pos_gesamt_url || null,
+        foto_extra: tracking?.foto_extra_url || null });
+      setEinsatzStatus(tracking?.actual_end_time ? 'completed' : isUnfinishedVisit(tracking) ? 'started' : 'idle');
+      setIsSwiped(Boolean(tracking?.actual_start_time));
+      setUnfinishedVisits(data.unfinished_assignments || []);
+      setScheduledVisit(data.scheduled_assignment || null);
+      setVisitLoadError('');
+      if (changed) { setAbweichendePauseSubmitted(false); setCurrentAssignmentNote(''); }
+      if (assignment) void loadPromotorNote(assignment.id);
+    } catch (error) {
+      if (version === loadVersionRef.current) setVisitLoadError(error instanceof Error ? error.message : 'Die Einsätze konnten nicht geladen werden.');
+    } finally {
+      if (version === loadVersionRef.current) setNextAssignmentLoading(false);
     }
   };
 
-  // Load next upcoming assignment (status assigned or buddy_tag) for this promotor
-  const loadNextAssignment = async () => {
-    const startTime = Date.now();
-    try {
-      setNextAssignmentLoading(true);
-      const res = await fetch('/api/me/next-assignment', { cache: 'no-store', credentials: 'include' });
-      if (res.ok) {
-        const data = await res.json();
-        setNextAssignment(data.assignment || null);
-        
-        // Load tracking data for persistent status if assignment is for today
-        if (data.assignment?.id) {
-          const assignmentDate = data.assignment.start_ts ? new Date(data.assignment.start_ts) : null;
-          const isToday = assignmentDate ? isDateToday(assignmentDate) : false;
-          if (isToday) {
-            await loadAssignmentTracking(data.assignment.id);
-          }
-          // Load promotor note for this assignment
-          await loadPromotorNote(data.assignment.id);
-        } else {
-          // Clear note if no assignment
-          setCurrentAssignmentNote('');
-        }
-      } else {
-        console.error('[loadNextAssignment] Failed with status:', res.status);
-        const errorData = await res.text();
-        console.error('[loadNextAssignment] Error response:', errorData);
-        setNextAssignment(null);
-      }
-    } catch (e) {
-      console.error('[loadNextAssignment] Exception:', e);
-      setNextAssignment(null);
-    } finally {
-      // Ensure minimum loading time to show beautiful skeletons
-      const elapsedTime = Date.now() - startTime;
-      const minLoadingTime = 600; // 0.6 seconds
-      const remainingTime = Math.max(0, minLoadingTime - elapsedTime);
-      
-      setTimeout(() => {
-        setNextAssignmentLoading(false);
-      }, remainingTime);
-    }
+  const selectDisplayedVisit = (id: string) => {
+    if (checkoutTargetRef.current || operationRef.current) return;
+    selectedVisitRef.current = id;
+    setNextAssignmentLoading(true);
+    void loadNextAssignment();
   };
-  
+
   useEffect(() => {
     loadProcessState();
     loadBuddyTags();
@@ -1164,72 +1131,28 @@ const loadProcessState = async () => {
     router.push(`/einsatz/${assignment.id}`);
   };
 
-  // New Timer Logic
   useEffect(() => {
-    if (einsatzStatus === "started" && nextAssignment?.end_ts) {
-      // Check if an outside-break was already reported for this assignment and keep the button as submitted
-      (async () => {
-        try {
-          if (nextAssignment?.id) {
-            const res = await fetch(`/api/promotors/assignments/outside-break?id=${nextAssignment.id}`, { cache: 'no-store' });
-            const data = await res.json().catch(() => ({}));
-            if (Array.isArray(data?.items) && data.items.length > 0) {
-              setAbweichendePauseSubmitted(true);
-            }
-          }
-        } catch {}
-      })();
-      const now = new Date();
-      // Parse end_ts as local time to avoid timezone offsets
-      const endDate = parseLocalFromISO(nextAssignment.end_ts);
-      assignmentEndDateRef.current = new Date(endDate); // Store the actual end date for this assignment
+    if (einsatzStatus !== 'started' || !nextAssignment?.end_ts) return;
+    const end = parseLocalFromISO(nextAssignment.end_ts).getTime();
+    const tick = () => setRemainingTime(Math.max(0, Math.floor((end - Date.now()) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [einsatzStatus, nextAssignment?.id, nextAssignment?.end_ts]);
 
-      let initialRemaining = Math.floor((endDate.getTime() - now.getTime()) / 1000);
-      
-      // If the assignment is for a future date, remaining time should be calculated from its start, or simply be very large
-      // For now, if it's a future assignment being "started", the countdown will be negative or huge.
-      // This test setup assumes we are "forcing" a start.
-      // If assignmentDateForEndDate is today, initialRemaining is correct.
-      // If assignmentDateForEndDate is future, this countdown is not really "active" until that day.
-      // For the purpose of testing the "completed" state by setting a past time, this is okay.
-      // For a real scenario, one wouldn't "start" a future assignment this way.
-
-      if (new Date(nextAssignment?.start_ts || 0).toDateString() !== now.toDateString() && initialRemaining > 0) {
-         // If starting a future assignment, we might not want the timer to run realistically yet.
-         // However, for testing the 'completed' state by setting a past time on the mock, we let it run.
-      }
-      
-      if (initialRemaining < 0) initialRemaining = 0; // If already past
-      
-      setRemainingTime(initialRemaining);
-
-      if (initialRemaining === 0) {
-        handleCompleteEinsatz();
-        return;
-      }
-
-      timerIntervalRef.current = setInterval(() => {
-        setRemainingTime(prevTime => {
-          if (prevTime <= 1) {
-            if(timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-            handleCompleteEinsatz();
-            return 0;
-          }
-          return prevTime - 1;
-        });
-      }, 1000);
-    } else {
-      if (timerIntervalRef.current) {
-        clearInterval(timerIntervalRef.current);
-        timerIntervalRef.current = null;
-      }
-    }
-    return () => {
-      if (timerIntervalRef.current) {
-        clearInterval(timerIntervalRef.current);
-      }
-    };
-  }, [einsatzStatus, nextAssignment?.start_ts, nextAssignment?.end_ts]); // Added dependencies
+  useEffect(() => {
+    if (einsatzStatus !== 'started' || !nextAssignment?.id) return;
+    let cancelled = false;
+    const assignmentId = nextAssignment.id;
+    void (async () => {
+      try {
+        const response = await fetch(`/api/promotors/assignments/outside-break?id=${assignmentId}`, { cache: 'no-store' });
+        const data = await response.json();
+        if (!cancelled && data.items?.length > 0) setAbweichendePauseSubmitted(true);
+      } catch {}
+    })();
+    return () => { cancelled = true; };
+  }, [einsatzStatus, nextAssignment?.id]);
 
   // Reset swipe position when einsatzStatus changes or component unmounts
   useEffect(() => {
@@ -1248,6 +1171,7 @@ const loadProcessState = async () => {
   
   const handleStartEinsatz = async (): Promise<boolean> => {
     if (!displayedAssignment?.id || isStartingEinsatz) return false;
+    operationRef.current = true;
     setIsStartingEinsatz(true);
 
     try {
@@ -1322,7 +1246,9 @@ const loadProcessState = async () => {
       alert(error instanceof Error ? error.message : 'Der Einsatz konnte nicht gestartet werden.');
       return false;
     } finally {
+      operationRef.current = false;
       setIsStartingEinsatz(false);
+      void loadNextAssignment();
     }
   };
 
@@ -1512,25 +1438,39 @@ const loadProcessState = async () => {
     }
   };
 
+  const captureCheckout = (): CheckoutTarget | null => {
+    if (checkoutTargetRef.current) return checkoutTargetRef.current;
+    const assignment = currentVisitRef.current;
+    if (!assignment) return null;
+    const target: CheckoutTarget = { assignment, photos: { ...uploadedPhotos }, historical: String(assignment.start_ts).slice(0, 10) < visitWallClockNow().slice(0, 10) };
+    checkoutTargetRef.current = target;
+    return target;
+  };
+
+  const cancelCheckout = () => {
+    if (isUploadingPhoto || isCompletingEinsatz) return;
+    checkoutTargetRef.current = null;
+    setShowPhotoUploadModal(false); setShowEarlyEndModal(false); setShowHistoricalCheckout(false);
+    setEarlyEndReason(''); setMinutesEarlyEnd(0);
+    void loadNextAssignment();
+  };
+
   const handleEarlyEnd = () => {
-    // Calculate time until the actual assignment end (using Vienna local time)
-    if (!nextAssignment?.end_ts) return;
-    
-    const now = new Date();
-    const endDate = parseLocalFromISO(nextAssignment.end_ts);
-    const timeDiffMs = endDate.getTime() - now.getTime();
-    const timeDiffMinutes = Math.floor(timeDiffMs / (1000 * 60));
-    
-    setMinutesEarlyEnd(timeDiffMinutes);
-    setShowEarlyEndModal(true);
+    const target = captureCheckout();
+    if (!target) return;
+    if (target.historical && !target.endTime) { setShowHistoricalCheckout(true); return; }
+    const minutes = Math.floor((parseLocalFromISO(target.assignment.end_ts).getTime() - Date.now()) / 60000);
+    if (minutes >= 15) { setMinutesEarlyEnd(minutes); setShowEarlyEndModal(true); }
+    else void handleCompleteEinsatz();
   };
 
   const handleEarlyEndSubmit = async () => {
-    if (earlyEndReason.trim()) {
-      setShowEarlyEndModal(false);
-      // Don't clear earlyEndReason here - let handleCompleteEinsatz use it and clear it after API success
-      await handleCompleteEinsatz();
-    }
+    if (!earlyEndReason.trim()) return;
+    const target = captureCheckout();
+    if (!target) return;
+    target.reason = earlyEndReason.trim(); target.minutesEarly = minutesEarlyEnd;
+    setShowEarlyEndModal(false);
+    await handleCompleteEinsatz();
   };
 
   const getPhotoTypeTitle = (step: 1 | 2 | 3 | 4) => {
@@ -1544,20 +1484,22 @@ const loadProcessState = async () => {
   };
 
   const handlePhotoUpload = async (file: File) => {
-    if (!displayedAssignment?.id) return;
-
+    const target = checkoutTargetRef.current;
+    if (!target || isUploadingPhoto) return;
+    const assignmentId = target.assignment.id;
+    const uploadStep = photoUploadStep;
     setIsUploadingPhoto(true);
     try {
-      const photoType = photoUploadStep === 1 ? 'foto_maschine' : 
-                       photoUploadStep === 2 ? 'foto_kapsellade' :
-                       photoUploadStep === 3 ? 'foto_pos_gesamt' : 'foto_extra';
+      const photoType = uploadStep === 1 ? 'foto_maschine' :
+                       uploadStep === 2 ? 'foto_kapsellade' :
+                       uploadStep === 3 ? 'foto_pos_gesamt' : 'foto_extra';
 
       const preparedPhoto = await prepareEinsatzPhoto(file);
       const prepareResponse = await fetch('/api/me/einsatz-photos/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          assignment_id: displayedAssignment.id,
+          assignment_id: assignmentId,
           photo_type: photoType,
           content_type: preparedPhoto.type,
           file_size: preparedPhoto.size,
@@ -1591,7 +1533,7 @@ const loadProcessState = async () => {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          assignment_id: displayedAssignment.id,
+          assignment_id: assignmentId,
           photo_type: photoType,
           path: preparedUpload.path,
         }),
@@ -1602,13 +1544,14 @@ const loadProcessState = async () => {
       }
 
       const nextPhotos = {
-        ...uploadedPhotos,
+        ...target.photos,
         [photoType]: data.photo_url,
       };
+      target.photos = nextPhotos;
       setUploadedPhotos(nextPhotos);
 
-      if (photoUploadStep < 4) {
-        setPhotoUploadStep(prev => (prev + 1) as 1 | 2 | 3 | 4);
+      if (uploadStep < 4) {
+        setPhotoUploadStep(nextRequiredPhotoStep(nextPhotos));
       } else {
         await handleCompleteEinsatz(true, nextPhotos);
       }
@@ -1626,91 +1569,52 @@ const loadProcessState = async () => {
     if (file) void handlePhotoUpload(file);
   };
 
-  const handleCompleteEinsatz = async (
-    skipPhotoUpload = false,
-    photos = uploadedPhotos
-  ): Promise<boolean> => {
-    const firstMissingPhotoStep = [
-      photos.foto_maschine,
-      photos.foto_kapsellade,
-      photos.foto_pos_gesamt,
-    ].findIndex((photo) => !photo);
-
-    if (!skipPhotoUpload && firstMissingPhotoStep !== -1) {
-      setPhotoUploadStep((firstMissingPhotoStep + 1) as 1 | 2 | 3);
-      setShowPhotoUploadModal(true);
-      return false;
-    }
-
-    if (!displayedAssignment?.id || isCompletingEinsatz) return false;
+  const handleCompleteEinsatz = async (_skipPhotoUpload = false, photos?: VisitPhotos): Promise<boolean> => {
+    const target = captureCheckout();
+    if (!target || operationRef.current || isCompletingEinsatz) return false;
+    if (photos) target.photos = photos;
+    if (target.historical && !target.endTime) { setShowHistoricalCheckout(true); return false; }
+    const photoKeys = ['foto_maschine', 'foto_kapsellade', 'foto_pos_gesamt'];
+    const missing = photoKeys.findIndex(key => !target.photos[key]);
+    if (missing !== -1) { setPhotoUploadStep((missing + 1) as 1 | 2 | 3); setShowPhotoUploadModal(true); return false; }
+    operationRef.current = true;
     setIsCompletingEinsatz(true);
-
+    let completed = false;
     try {
-      // Get Austrian local time as ISO string WITHOUT timezone conversion
-      const now = new Date();
-      // Use sv-SE locale which gives YYYY-MM-DD HH:mm:ss format
-      const austrianTimeString = now.toLocaleString('sv-SE', { 
-        timeZone: 'Europe/Vienna',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false
-      }).replace(' ', 'T') + '.000Z';  // Add T and fake Z to make it look like ISO but with Austrian time
-      
-      // Update assignment tracking with actual end time and early end reason if applicable
-      if (displayedAssignment?.id) {
-        const updateData: any = {
-          assignment_id: displayedAssignment.id,
-          actual_end_time: austrianTimeString,
-          status: 'beendet'
-        };
-        
-        // Add early end reason if this was an early end
-        if (earlyEndReason.trim()) {
-          updateData.early_end_reason = earlyEndReason.trim();
-          updateData.minutes_early_end = minutesEarlyEnd;
-        } else {
+      const response = await fetch('/api/assignments/today', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assignment_id: target.assignment.id, actual_end_time: target.endTime || visitWallClockNow(),
+          status: 'beendet', historical_checkout: target.historical,
+          ...(target.reason ? { early_end_reason: target.reason, minutes_early_end: target.minutesEarly } : {}) }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (data.code === 'HISTORICAL_CHECKOUT_TIME_REQUIRED') {
+          target.historical = true; setShowPhotoUploadModal(false); setShowHistoricalCheckout(true); return false;
         }
-        
-        const response = await fetch('/api/assignments/today', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updateData)
-        });
-        
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({}));
-          if (errorData.code === 'REQUIRED_PHOTOS_MISSING') {
-            const missingSteps: Record<string, 1 | 2 | 3> = {
-              foto_maschine_url: 1,
-              foto_kapsellade_url: 2,
-              foto_pos_gesamt_url: 3,
-            };
-            const firstMissing = errorData.missing_photo_types?.[0];
-            setPhotoUploadStep(missingSteps[firstMissing] || 1);
-            setShowPhotoUploadModal(true);
-          }
-          throw new Error(errorData.error || 'Der Einsatz konnte nicht beendet werden.');
-        } else {
-          // Clear early end reason after successful submission
-          setEarlyEndReason("");
-          setMinutesEarlyEnd(0);
+        if (data.code === 'REQUIRED_PHOTOS_MISSING') {
+          for (const field of data.missing_photo_types || []) target.photos[field.replace(/_url$/, '')] = null;
+          setUploadedPhotos({ ...target.photos } as typeof uploadedPhotos);
+          const step = photoKeys.findIndex(key => !target.photos[key]);
+          setPhotoUploadStep((step + 1) as 1 | 2 | 3); setShowPhotoUploadModal(true);
         }
+        throw new Error(data.error || 'Der Einsatz konnte nicht beendet werden.');
       }
-      
-      setEinsatzStatus("completed");
-      setLastCompletedAssignmentDate(assignmentEndDateRef.current ? new Date(assignmentEndDateRef.current) : new Date());
-      setShowPhotoUploadModal(false);
+      completed = true;
+      setCompletedVisit(target.assignment);
+      setEinsatzStatus('completed');
+      setShowPhotoUploadModal(false); setShowHistoricalCheckout(false); setShowEarlyEndModal(false);
+      setEarlyEndReason(''); setMinutesEarlyEnd(0);
+      checkoutTargetRef.current = null;
+      selectedVisitRef.current = null; syncVisitUrl(null);
       return true;
     } catch (error) {
-      console.error('Error completing einsatz:', error);
-      alert(error instanceof Error ? error.message : 'Der Einsatz konnte nicht beendet werden.');
+      alert(error instanceof Error ? error.message : 'Der Einsatz konnte nicht beendet werden. Bitte erneut versuchen.');
       return false;
     } finally {
+      operationRef.current = false;
       setIsCompletingEinsatz(false);
+      if (completed) void loadNextAssignment();
     }
   };
 
@@ -2109,7 +2013,7 @@ const loadProcessState = async () => {
   const isAssignmentForToday = assignmentDate ? isDateToday(assignmentDate) : false;
   const daysUntilAssignment = assignmentDate ? getCalendarDaysUntil(assignmentDate) : 0;
 
-  let cardTitle = isAssignmentForToday ? "Heutiger Einsatz" : "Nächster Einsatz";
+  let cardTitle = einsatzStatus === "started" && !isAssignmentForToday ? "Offener Einsatz" : isAssignmentForToday ? "Heutiger Einsatz" : "Nächster Einsatz";
   let daysIndicatorValue: number | null = null;
   let daysIndicatorUnit: string | null = null;
 
@@ -2146,6 +2050,17 @@ const loadProcessState = async () => {
           </div>
         </section>
 
+        {(unfinishedVisits.length > 0 || scheduledVisit) && <div className="mb-4 space-y-2">
+          <label id="visit-choice-label" className="text-sm font-medium text-gray-700 dark:text-gray-300">Einsatz auswählen</label>
+          <Select value={nextAssignment?.id || undefined} onValueChange={selectDisplayedVisit}
+            disabled={Boolean(checkoutTargetRef.current) || isStartingEinsatz || isUploadingPhoto || isCompletingEinsatz}>
+            <SelectTrigger aria-labelledby="visit-choice-label" className="w-full rounded-lg"><SelectValue placeholder="Einsatz auswählen" /></SelectTrigger>
+            <SelectContent>{[...unfinishedVisits, ...(scheduledVisit && !unfinishedVisits.some(visit => visit.id === scheduledVisit.id) ? [scheduledVisit] : [])].map(visit =>
+              <SelectItem key={visit.id} value={visit.id}>{unfinishedVisits.some(open => open.id === visit.id) ? 'Offen' : 'Geplant'} · {String(visit.start_ts).slice(0, 10).split('-').reverse().join('.')} · {visit.location_text || visit.title}</SelectItem>
+            )}</SelectContent>
+          </Select>
+        </div>}
+        {visitLoadError && <div role="alert" className="mb-4 flex items-center gap-2 text-sm text-red-600">{visitLoadError}<Button variant="outline" size="sm" onClick={() => void loadNextAssignment()}>Erneut laden</Button></div>}
         {/* Today's Planned Einsatz / Next Einsatz */}
         <Card className="mb-6 border-blue-300 dark:border-blue-700 shadow-lg">
           <CardHeader className="bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-t-lg flex flex-row justify-between items-center py-3 px-4">
@@ -2375,7 +2290,7 @@ const loadProcessState = async () => {
                 </div>
             )}
             {/* If not for today, maybe show a placeholder or different info if needed, for now it's blank if no swipe */}
-            {!isAssignmentForToday && (
+            {displayedAssignment && !isAssignmentForToday && einsatzStatus !== "started" && (
                  <div className="mt-4 p-3 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-center">
                     <p className="text-sm text-gray-600 dark:text-gray-400">Dieser Einsatz ist für einen zukünftigen Tag geplant.</p>
                  </div>
@@ -2404,10 +2319,11 @@ const loadProcessState = async () => {
             </CardHeader>
             <CardContent className="text-center">
               <div className="text-5xl font-bold my-4 text-gray-800 dark:text-gray-100">{formatTime(remainingTime)}</div>
-              <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">Verbleibende Zeit. Dein Einsatz wird erfasst.</p>
+              <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">{!isAssignmentForToday ? 'Dieser Einsatz ist noch offen. Ergänze die Fotos und bestätige die tatsächliche Endzeit.' : remainingTime === 0 ? 'Geplantes Ende erreicht. Bitte Fotos ergänzen und den Einsatz abschließen.' : 'Verbleibende Zeit. Dein Einsatz wird erfasst.'}</p>
               
               {/* Action buttons */}
               <div className="space-y-3">
+                {isAssignmentForToday && (
                 <Button 
                   onClick={handleAbweichendePause}
                   disabled={abweichendePauseSubmitted}
@@ -2426,23 +2342,26 @@ const loadProcessState = async () => {
                     "Ich mache Pause außerhalb von 12–14 Uhr"
                   )}
                 </Button>
+                )}
                 
                 <Button 
                   onClick={handleEarlyEnd}
+                  disabled={nextAssignmentLoading || isCompletingEinsatz || isUploadingPhoto}
                   variant="outline"
                   className="w-full py-2.5 border-rose-200 dark:border-rose-700 text-red-600 dark:text-red-400 hover:bg-rose-50 dark:hover:bg-rose-900/20"
                 >
-                  Einsatz frühzeitig beenden
+                  Einsatz abschließen
                 </Button>
+                {checkoutTargetRef.current && !showPhotoUploadModal && !showHistoricalCheckout && !showEarlyEndModal && (
+                  <Button type="button" variant="ghost" disabled={isCompletingEinsatz || isUploadingPhoto} onClick={cancelCheckout}>Abschluss abbrechen</Button>
+                )}
               </div>
             </CardContent>
           </Card>
         )}
         
         {/* Einsatz abgeschlossen Card - show when completed OR when both timestamps exist from tracking data */}
-        {(einsatzStatus === "completed" && 
-          ((lastCompletedAssignmentDate && isDateToday(lastCompletedAssignmentDate)) || 
-           (trackingData?.actual_start_time && trackingData?.actual_end_time))) && (
+        {completedVisit && (
           <Card className="mb-6 border-sky-300 dark:border-sky-700 shadow-lg bg-gradient-to-br from-sky-50 dark:from-sky-900/40 to-transparent">
             <CardHeader className="pb-3">
               <CardTitle className="flex items-center text-sky-600 dark:text-sky-400">
@@ -2452,7 +2371,7 @@ const loadProcessState = async () => {
             </CardHeader>
             <CardContent className="text-center">
               <div className="my-4 space-y-2">
-                <p className="text-lg font-semibold text-gray-800 dark:text-gray-100">Dein Einsatz für heute ist beendet.</p> {/* Clarified "for today" */}
+                <p className="text-lg font-semibold text-gray-800 dark:text-gray-100">Einsatz vom {String(completedVisit.start_ts).slice(0, 10).split('-').reverse().join('.')} ist abgeschlossen.</p> {/* Clarified "for today" */}
                 <div className="bg-gray-100 dark:bg-gray-800 p-3 rounded-md text-sm text-gray-700 dark:text-gray-300">
                   <Info className="inline-block h-4 w-4 mr-1.5 mb-0.5 text-sky-500" />
                   Bitte vergiss nicht, deine genauen Arbeits- und Pausenzeiten im <strong>Demotool</strong> einzutragen.
@@ -3694,13 +3613,13 @@ const loadProcessState = async () => {
         <>
           <div 
             className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50" 
-            onClick={() => setShowEarlyEndModal(false)}
+            onClick={cancelCheckout}
           ></div>
           <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white dark:bg-gray-900 rounded-2xl shadow-2xl z-50 w-[90vw] max-w-md overflow-hidden">
             {/* Header with red gradient */}
             <div className="relative bg-gradient-to-r from-red-500 via-red-600 to-rose-600 text-white p-6">
                   <button
-                onClick={() => setShowEarlyEndModal(false)}
+                onClick={cancelCheckout}
                 className="absolute top-4 right-4 p-1.5 hover:bg-white/20 rounded-lg transition-colors"
               >
                 <X className="h-5 w-5" />
@@ -3737,7 +3656,7 @@ const loadProcessState = async () => {
               <div className="flex space-x-3">
                 <Button 
                   variant="outline"
-                  onClick={() => setShowEarlyEndModal(false)}
+                  onClick={cancelCheckout}
                   className="flex-1 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-800"
                 >
                   Abbrechen
@@ -3791,12 +3710,16 @@ const loadProcessState = async () => {
         </>
       )}
 
+      <HistoricalCheckoutDialog open={showHistoricalCheckout} assignment={checkoutTargetRef.current?.assignment}
+        startedAt={trackingData?.actual_start_time} onCancel={cancelCheckout}
+        onConfirm={end => { const target = checkoutTargetRef.current; if (!target) return; target.endTime = end; target.historical = true; setShowHistoricalCheckout(false); void handleCompleteEinsatz(); }} />
       {/* Photo Upload Modal */}
       {showPhotoUploadModal && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-white dark:bg-gray-900 rounded-2xl shadow-2xl w-[90vw] max-w-md overflow-hidden">
             {/* Header */}
             <div className="relative bg-gradient-to-r from-blue-500 via-blue-600 to-indigo-600 text-white p-6">
+              <button type="button" aria-label="Fotoabschluss abbrechen" onClick={cancelCheckout} disabled={isUploadingPhoto || isCompletingEinsatz} className="absolute right-4 top-4 rounded-lg p-1 disabled:opacity-50"><X className="h-5 w-5" /></button>
               <div className="text-center">
                 <div className="inline-flex items-center justify-center w-12 h-12 bg-white/20 backdrop-blur-sm rounded-full mb-3">
                   <Camera className="h-6 w-6" />

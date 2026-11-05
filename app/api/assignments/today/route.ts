@@ -2,6 +2,7 @@ import { createSupabaseServerClientAsync } from '@/lib/supabase/server';
 import { createSupabaseServiceClient } from '@/lib/supabase/service';
 import { withEinsatzPhotoUrls } from '@/lib/storage/einsatzPhotos';
 import { ASSIGNMENT_LOCATION_TRACKING_ENABLED } from '@/lib/location/config';
+import { historicalCheckoutError, visitWallClockNow } from '@/lib/einsatz/visitWorkflow';
 import {
   ASSIGNMENT_LOCATION_RADIUS_METERS,
   calculateDistanceMeters,
@@ -283,7 +284,7 @@ export async function PATCH(request: Request) {
     }
 
     const body = await request.json();
-    const { assignment_id, user_id, action, status, actual_start_time, actual_end_time, early_start_reason, minutes_early_start, early_end_reason, minutes_early_end, foto_maschine_url, foto_kapsellade_url, foto_pos_gesamt_url, foto_extra_url, location } = body;
+    const { assignment_id, user_id, action, status, actual_start_time, actual_end_time, early_start_reason, minutes_early_start, early_end_reason, minutes_early_end, foto_maschine_url, foto_kapsellade_url, foto_pos_gesamt_url, foto_extra_url, location, historical_checkout } = body;
 
     if (!assignment_id) {
       return NextResponse.json({ error: 'Missing assignment_id' }, { status: 400 });
@@ -336,7 +337,7 @@ export async function PATCH(request: Request) {
 
     const { data: existing, error: existingError } = await service
       .from('assignment_tracking')
-      .select('id, actual_start_time, foto_maschine_url, foto_kapsellade_url, foto_pos_gesamt_url, market_latitude, market_longitude, market_geocoded_address, market_geocoded_at')
+      .select('id, actual_start_time, actual_end_time, status, foto_maschine_url, foto_kapsellade_url, foto_pos_gesamt_url, market_latitude, market_longitude, market_geocoded_address, market_geocoded_at')
       .eq('assignment_id', assignment_id)
       .eq('user_id', targetUserId)
       .maybeSingle();
@@ -356,6 +357,7 @@ export async function PATCH(request: Request) {
     );
 
     if (isPromotorCompletion) {
+      if (existing?.actual_end_time) return NextResponse.json({ success: true, data: existing });
       const requiredPhotoFields = [
         'foto_maschine_url',
         'foto_kapsellade_url',
@@ -373,6 +375,17 @@ export async function PATCH(request: Request) {
           { status: 409 }
         );
       }
+    }
+
+    if (isPromotorCompletion) {
+      const end = actual_end_time || (action === 'stop' ? visitWallClockNow() : null);
+      const checkoutError = historicalCheckoutError(assignmentSchedule, existing, end, historical_checkout === true);
+      if (checkoutError) return NextResponse.json({
+        error: checkoutError === 'HISTORICAL_CHECKOUT_TIME_REQUIRED'
+          ? 'Bitte bestätige das tatsächliche Enddatum und die Endzeit dieses offenen Einsatzes.'
+          : 'Bitte prüfe die Endzeit. Sie muss nach dem Beginn liegen und darf nicht in der Zukunft sein.',
+        code: checkoutError,
+      }, { status: 409 });
     }
 
     let updateData: any = { updated_at: new Date().toISOString() };
@@ -442,7 +455,7 @@ export async function PATCH(request: Request) {
           updateData.status = 'gestartet';
           break;
         case 'stop':
-          updateData.actual_end_time = austrianTimeString;
+          updateData.actual_end_time = historical_checkout === true && actual_end_time ? actual_end_time : austrianTimeString;
           updateData.status = 'beendet';
           break;
         case 'update_status':
@@ -523,13 +536,18 @@ export async function PATCH(request: Request) {
     // Update or create tracking record
     let result;
     if (existing) {
-      // Update existing record
-      result = await service
+      let query = service
         .from('assignment_tracking')
         .update(updateData)
-        .eq('id', existing.id)
-        .select()
-        .single();
+        .eq('id', existing.id);
+      if (isPromotorCompletion) query = query.is('actual_end_time', null);
+      result = await query.select().maybeSingle();
+      if (isPromotorCompletion && !result.error && !result.data) {
+        const finished = await service.from('assignment_tracking').select('id,actual_start_time,actual_end_time,status')
+          .eq('id', existing.id).maybeSingle();
+        if (finished.data?.actual_end_time) return NextResponse.json({ success: true, data: finished.data });
+        return NextResponse.json({ error: 'Der Einsatzstatus wurde geändert. Bitte erneut laden.' }, { status: 409 });
+      }
     } else {
       // Create new record
       result = await service

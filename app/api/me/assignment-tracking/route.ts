@@ -1,9 +1,10 @@
 import { createSupabaseServerClientAsync } from '@/lib/supabase/server';
 import { createSupabaseServiceClient } from '@/lib/supabase/service';
 import { withEinsatzPhotoUrls } from '@/lib/storage/einsatzPhotos';
+import { VISIT_TRACKING_FIELDS } from '@/lib/einsatz/visitWorkflow';
 import { NextResponse } from 'next/server';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const supabase = await createSupabaseServerClientAsync();
 
@@ -14,6 +15,13 @@ export async function GET() {
     }
 
     const service = createSupabaseServiceClient();
+    const assignmentId = new URL(request.url).searchParams.get('assignment_id');
+    if (assignmentId) {
+      const { data, error } = await service.from('assignment_tracking').select(VISIT_TRACKING_FIELDS)
+        .eq('assignment_id', assignmentId).eq('user_id', user.id).maybeSingle();
+      if (error) return NextResponse.json({ error: 'Tracking konnte nicht geladen werden.' }, { status: 503 });
+      return NextResponse.json({ assignments: data ? [withEinsatzPhotoUrls(data)] : [] }, { headers: { 'Cache-Control': 'private, no-store' } });
+    }
     const { data: tracking, error: trackingError } = await service
       .from('todays_assignments')
       .select(`

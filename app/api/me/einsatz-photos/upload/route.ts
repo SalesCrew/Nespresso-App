@@ -61,6 +61,12 @@ async function requireParticipation(
     );
   }
 
+  const { data: tracking, error: trackingError } = await service.from('assignment_tracking')
+    .select('actual_start_time,actual_end_time').eq('assignment_id', assignmentId).eq('user_id', userId).maybeSingle();
+  if (trackingError) return NextResponse.json({ error: 'Der Einsatzstatus konnte nicht geprüft werden.' }, { status: 503 });
+  if (!tracking?.actual_start_time || tracking.actual_end_time) return NextResponse.json({
+    error: 'Fotos können nur für einen gestarteten, noch offenen Einsatz hochgeladen werden.', code: 'VISIT_NOT_ACTIVE',
+  }, { status: 409 });
   return null;
 }
 
@@ -204,25 +210,21 @@ export async function PATCH(req: NextRequest) {
     }
 
     const photoField = PHOTO_FIELDS[photoType];
-    const { error: trackingError } = await service
+    const { data: savedTracking, error: trackingError } = await service
       .from('assignment_tracking')
-      .upsert(
-        {
-          assignment_id: assignmentId,
-          user_id: user.id,
-          [photoField]: path,
-        },
-        { onConflict: 'assignment_id,user_id' }
-      );
+      .update({ [photoField]: path })
+      .eq('assignment_id', assignmentId).eq('user_id', user.id)
+      .is('actual_end_time', null).not('actual_start_time', 'is', null)
+      .select('id').maybeSingle();
 
     if (trackingError) {
       console.error('Error saving Einsatz photo reference:', trackingError);
-      await removeUploadedObject(service, path);
       return NextResponse.json(
         { error: 'Das Foto konnte dem Einsatz nicht zugeordnet werden.' },
         { status: 500 }
       );
     }
+    if (!savedTracking) return NextResponse.json({ error: 'Dieser Einsatz wurde bereits abgeschlossen. Bitte lade die Einsätze neu.', code: 'VISIT_NOT_ACTIVE' }, { status: 409 });
 
     return NextResponse.json({
       photo_url: einsatzPhotoUrl(assignmentId, user.id, photoField),
