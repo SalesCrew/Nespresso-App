@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createSupabaseServerClient } from '@/lib/supabase/server'
 import { createSupabaseServiceClient } from '@/lib/supabase/service'
+import { normalizeDeclineReason } from '@/lib/einsatz/inviteDeclineReasons'
 
 export async function POST(_req: Request, { params }: { params: { id: string } }) {
   try {
@@ -15,10 +16,10 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     }
 
     const svc = createSupabaseServiceClient()
-    
+
     // Build update object based on status
     const updateData: any = { status }
-    
+
     // Only set responded_at for initial responses, not for verstanden or rejected_handled
     if (status !== 'verstanden' && status !== 'rejected_handled') {
       updateData.responded_at = new Date().toISOString()
@@ -26,12 +27,26 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
       // For verstanden and rejected_handled, also set acknowledged_at
       updateData.acknowledged_at = new Date().toISOString()
     }
-    
-    const { error } = await svc
+
+    // A declined invitation stores the promotor's reason (required in the promotor UI).
+    const declineReason = status === 'withdrawn' ? normalizeDeclineReason(body?.reason) : ''
+    if (declineReason) updateData.decline_reason = declineReason
+
+    const update = svc
       .from('assignment_invitations')
       .update(updateData)
       .eq('assignment_id', params.id)
       .eq('user_id', auth.user.id)
+
+    if (declineReason) {
+      // Confirm the reason really landed on the caller's invitation.
+      const { data: updated, error } = await update.select('id')
+      if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+      if (!updated || updated.length === 0) return NextResponse.json({ error: 'invitation not found' }, { status: 404 })
+      return NextResponse.json({ ok: true })
+    }
+
+    const { error } = await update
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
 
     return NextResponse.json({ ok: true })
@@ -39,5 +54,3 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     return NextResponse.json({ error: e?.message || 'Server error' }, { status: 500 })
   }
 }
-
-

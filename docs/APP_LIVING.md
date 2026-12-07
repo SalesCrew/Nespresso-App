@@ -1,6 +1,6 @@
 # SalesCrew / Nespresso app — living engineering reference
 
-Last updated: 8 October 2026. Latest change: targeted correction of an existing monthly premium statement.
+Last updated: 7 December 2026. Latest change: Einsatz-Anfragen "Alle annehmen" and a required reason per declined market (`assignment_invitations.decline_reason`).
 
 ## Read this first
 
@@ -60,6 +60,19 @@ The Next frontend/API deploys to Vercel. `server.js` runs the separate Socket.IO
 ### Storage and sensitive access
 
 Contracts, identity/employment documents, profile pictures, assignment photos, market photos, chat attachments/group pictures and message responses use separate bucket/workflow paths. Signed upload/confirm and signed download/proxy routes are distinct. Release storage helpers authorize access and translate legacy paths. Existing DSGVO migrations move sensitive content behind ownership/member/admin restrictions and include audit/privacy structures. Preserve those restrictions when adding UI or APIs.
+
+## Einsätze bestätigen: accept all and decline reasons — 7 December 2026
+
+Requested from the SIMPL card "Einsätze bestätigen" (Shirin, 6 Oct): promotors confirm planned shifts at once or deselect single ones, and every deselection needs a reason. The existing Anfragen flow on `promotors/einsatz` was kept; only these parts were added:
+
+- **Alle annehmen** next to **Auswählen** sends every open invitation as `applied`, with no window.
+- **Auswählen** with unselected invitations opens a blocking window ("Begründung erforderlich"): one reason per market (several dates at the same `location_text` share one field, grouping ignores case and spacing). It has no close button and ignores backdrop/Escape. Nothing is sent until every market has a non-empty reason; then selected invitations go to `applied` and the rest to `withdrawn` with the reason. Failed calls keep the window open with a retry message; the status updates are idempotent.
+- `POST /api/assignments/[id]/invites/respond` accepts an optional `reason` with `withdrawn`, trims it to at most 1000 characters, writes it to `assignment_invitations.decline_reason` and returns 404 if the caller has no such invitation. Calls without a reason (buddy tags, older paths) behave as before.
+- Schema: `supabase/migrations/20261207112300_invitation_decline_reason.sql` adds the nullable `decline_reason text` column with a 1–1000 character check. Applied to the live project on 7 Dec 2026 (table had 0 rows); no backfill.
+- Logic lives in `lib/einsatz/inviteDeclineReasons.ts`; tests in `tests/invite-decline-reasons.test.cjs` (grouping, required reasons, route storage/ownership, migration shape).
+- Not included yet: showing the reasons to admins (e.g. the Einsatzplan "Abgelehnt" popup), admin notification on replies, keeping the promotor name on declined shifts until admins confirm, declining all shifts at once (at least one must still be selected), and reasons for unselected replacement dates (Ersatztermine).
+
+Verification used an isolated in-memory Supabase stand-in and a copy of the app without production keys (project-context `anfragen-reasons-20261207/`).
 
 ## Existing premium correction — 8 October 2026
 
@@ -177,7 +190,7 @@ The table lists actual exported methods and literal database/storage/RPC referen
 | /api/assignments/[id]/applications | GET | assignment_invitations, user_profiles |  |
 | /api/assignments/[id]/invites/accept | POST | assignment_invitations |  |
 | /api/assignments/[id]/invites/acknowledge | POST | assignment_invitations |  |
-| /api/assignments/[id]/invites/respond | POST | assignment_invitations |  |
+| /api/assignments/[id]/invites/respond | POST | assignment_invitations (status, responded/acknowledged_at, decline_reason) |  |
 | /api/assignments/[id]/invites/status | GET | assignment_invitations |  |
 | /api/assignments/[id]/match-market | POST | assignments, markets |  |
 | /api/assignments/[id]/participants/choose | POST, DELETE | assignment_participants, assignments |  |

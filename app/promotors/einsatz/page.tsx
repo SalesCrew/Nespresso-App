@@ -65,6 +65,13 @@ import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import HistoricalCheckoutDialog from "@/components/assignment/HistoricalCheckoutDialog"
 import { isUnfinishedVisit, nextRequiredPhotoStep, visitWallClockNow } from "@/lib/einsatz/visitWorkflow"
+import {
+  DECLINE_REASON_MAX_LENGTH,
+  buildInviteResponses,
+  groupUnselectedByMarket,
+  missingReasonKeys,
+  type DeclinedMarketGroup,
+} from "@/lib/einsatz/inviteDeclineReasons"
 
 // Mock data for today's assignment
 const getFutureDate = (days: number): Date => {
@@ -256,7 +263,13 @@ export default function EinsatzPage() {
     replacementAssignments: [],
     selectedIds: []
   });
-  
+
+  // Required reasons for invitations the promotor does not take (one per market)
+  const [declineDraft, setDeclineDraft] = useState<{ groups: DeclinedMarketGroup[]; selectedIds: string[] } | null>(null);
+  const [declineReasons, setDeclineReasons] = useState<Record<string, string>>({});
+  const [isSubmittingInvites, setIsSubmittingInvites] = useState(false);
+  const [inviteSubmitError, setInviteSubmitError] = useState<string | null>(null);
+
   // Keep old state variables temporarily for compatibility
   const [assignments, setAssignments] = useState<any[]>([]);
   const [selectedAssignmentIds, setSelectedAssignmentIds] = useState<number[]>([]);
@@ -1715,43 +1728,63 @@ const loadProcessState = async () => {
     });
   };
 
+  // Sends the answers for all invitations: selected → applied, others → withdrawn with reason.
+  // Each call is an idempotent status update, so a failed attempt can simply be repeated.
+  const submitInviteResponses = async (selectedIds: string[], reasons: Record<string, string>) => {
+    setIsSubmittingInvites(true);
+    setInviteSubmitError(null);
+    try {
+      const responses = buildInviteResponses(processState.invitedAssignments, selectedIds, reasons);
+      for (const response of responses) {
+        const res = await fetch(`/api/assignments/${response.assignmentId}/invites/respond`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify(response.status === 'withdrawn'
+            ? { status: 'withdrawn', reason: response.reason }
+            : { status: 'applied' })
+        });
+        if (!res.ok) throw new Error(`respond ${res.status}`);
+      }
+      setDeclineDraft(null);
+      setDeclineReasons({});
+      await loadProcessState();
+    } catch (error) {
+      console.error('Error submitting assignments:', error);
+      setInviteSubmitError('Deine Antwort konnte nicht gespeichert werden. Bitte versuche es erneut.');
+    } finally {
+      setIsSubmittingInvites(false);
+    }
+  };
+
   const handleNewSubmitAssignments = async () => {
-    
+
     if (processState.selectedIds.length === 0) {
       console.error('No assignments selected!');
       return;
     }
-    
-    try {
-      // Submit selected assignments
-      for (const assignmentId of processState.selectedIds) {
-        await fetch(`/api/assignments/${assignmentId}/invites/respond`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ status: 'applied' })
-        });
-      }
-      
-      // Withdraw unselected assignments
-      const unselectedIds = processState.invitedAssignments
-        .filter(a => !processState.selectedIds.includes(a.id))
-        .map(a => a.id);
-        
-      for (const assignmentId of unselectedIds) {
-        await fetch(`/api/assignments/${assignmentId}/invites/respond`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ status: 'withdrawn' })
-        });
-      }
-      
-      // Reload state
-      await loadProcessState();
-    } catch (error) {
-      console.error('Error submitting assignments:', error);
+
+    const groups = groupUnselectedByMarket(processState.invitedAssignments, processState.selectedIds);
+    if (groups.length > 0) {
+      // Nothing is sent until every market that was not taken has a reason.
+      setInviteSubmitError(null);
+      setDeclineReasons(prev => Object.fromEntries(groups.map(group => [group.key, prev[group.key] || ''])));
+      setDeclineDraft({ groups, selectedIds: [...processState.selectedIds] });
+      return;
     }
+
+    await submitInviteResponses(processState.selectedIds, {});
+  };
+
+  const handleAcceptAllInvites = async () => {
+    const allIds = processState.invitedAssignments.map(a => a.id);
+    setProcessState(prev => ({ ...prev, selectedIds: allIds }));
+    await submitInviteResponses(allIds, {});
+  };
+
+  const handleSubmitDeclineReasons = async () => {
+    if (!declineDraft || missingReasonKeys(declineDraft.groups, declineReasons).length > 0) return;
+    await submitInviteResponses(declineDraft.selectedIds, declineReasons);
   };
 
   const handleNewSubmitReplacements = async () => {
@@ -2559,13 +2592,28 @@ const loadProcessState = async () => {
                   </div>
                 ))}
               </div>
-              <Button 
-                className="w-full mt-4 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white"
-                onClick={handleNewSubmitAssignments}
-                disabled={processState.selectedIds.length === 0}
-              >
-                Auswählen
-              </Button>
+              <div className="mt-4 grid grid-cols-2 gap-3 px-4">
+                <Button
+                  variant="outline"
+                  className="w-full px-2 border-green-500 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-600 dark:text-green-400 dark:hover:bg-green-900/20"
+                  onClick={handleAcceptAllInvites}
+                  disabled={isSubmittingInvites || processState.invitedAssignments.length === 0}
+                >
+                  {isSubmittingInvites && !declineDraft
+                    ? <Loader2 className="h-4 w-4 animate-spin" />
+                    : 'Alle annehmen'}
+                </Button>
+                <Button
+                  className="w-full px-2 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white"
+                  onClick={handleNewSubmitAssignments}
+                  disabled={processState.selectedIds.length === 0 || isSubmittingInvites}
+                >
+                  Auswählen
+                </Button>
+              </div>
+              {inviteSubmitError && !declineDraft && (
+                <p className="mt-2 text-center text-xs text-red-600 dark:text-red-400">{inviteSubmitError}</p>
+              )}
                 </CardContent>
               </Card>
         ) : ['waiting', 'accepted', 'declined', 'partially_accepted'].includes(processState.stage) ? (
@@ -3546,6 +3594,94 @@ const loadProcessState = async () => {
           </div>
         </>
       )}
+
+      {/* Decline reasons: stays open until every market that was not taken has a reason */}
+      {declineDraft && (() => {
+        const missing = missingReasonKeys(declineDraft.groups, declineReasons);
+        const done = declineDraft.groups.length - missing.length;
+        return (
+          <>
+            <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[60]" aria-hidden="true"></div>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="decline-reasons-title"
+              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white dark:bg-gray-900 rounded-2xl shadow-2xl z-[60] w-[90vw] max-w-md max-h-[85vh] flex flex-col overflow-hidden"
+            >
+              <div className="bg-gradient-to-r from-blue-500 to-indigo-600 text-white p-6 text-center shrink-0">
+                <div className="inline-flex items-center justify-center w-12 h-12 bg-white/20 backdrop-blur-sm rounded-full mb-3">
+                  <MessageSquare className="h-6 w-6" />
+                </div>
+                <h2 id="decline-reasons-title" className="text-xl font-bold mb-1">Begründung erforderlich</h2>
+                <p className="text-blue-100 text-sm">
+                  Bitte schreib für jeden Markt, den du nicht annimmst, warum. Erst dann wird deine Auswahl gesendet.
+                </p>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                {declineDraft.groups.map((group) => {
+                  const fieldId = `decline-reason-${group.key.replace(/[^a-z0-9]+/gi, '-')}`;
+                  const isMissing = missing.includes(group.key);
+                  const [marketName, ...addressParts] = group.location.split(',');
+                  const address = addressParts.join(',').trim();
+                  return (
+                    <div key={group.key} className="rounded-xl border border-gray-200 dark:border-gray-700 p-3">
+                      <label htmlFor={fieldId} className="block">
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-gray-800 dark:text-gray-100">{marketName.trim()}</span>
+                          {!isMissing && <Check className="h-4 w-4 shrink-0 text-green-500" aria-label="Begründet" />}
+                        </span>
+                        {address && (
+                          <span className="block text-xs text-gray-500 dark:text-gray-400">{address}</span>
+                        )}
+                      </label>
+                      <div className="mt-2 space-y-1">
+                        {group.assignments.map((assignment) => (
+                          <div
+                            key={assignment.id}
+                            className="flex items-center justify-between text-xs text-gray-600 dark:text-gray-300"
+                          >
+                            <span>{assignment.date}</span>
+                            <span className="tabular-nums text-gray-500 dark:text-gray-400">{assignment.time}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <Textarea
+                        id={fieldId}
+                        value={declineReasons[group.key] || ''}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setDeclineReasons(prev => ({ ...prev, [group.key]: value }));
+                        }}
+                        maxLength={DECLINE_REASON_MAX_LENGTH}
+                        placeholder="Warum nimmst du diesen Einsatz nicht an?"
+                        aria-invalid={isMissing}
+                        className="mt-3 w-full min-h-[72px] resize-none text-sm border-gray-200 dark:border-gray-700 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="shrink-0 border-t border-gray-100 dark:border-gray-800 p-4">
+                {inviteSubmitError && (
+                  <p className="mb-2 text-center text-xs text-red-600 dark:text-red-400">{inviteSubmitError}</p>
+                )}
+                <p className="mb-3 text-center text-xs text-gray-500 dark:text-gray-400">
+                  {done} von {declineDraft.groups.length} {declineDraft.groups.length === 1 ? 'Markt' : 'Märkten'} begründet
+                </p>
+                <Button
+                  onClick={handleSubmitDeclineReasons}
+                  disabled={missing.length > 0 || isSubmittingInvites}
+                  className="w-full bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isSubmittingInvites ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Absenden'}
+                </Button>
+              </div>
+            </div>
+          </>
+        );
+      })()}
 
       {/* Early Start Reason Modal */}
       {showEarlyStartModal && (
