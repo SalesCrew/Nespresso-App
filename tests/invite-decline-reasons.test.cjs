@@ -100,3 +100,26 @@ test('the migration adds a nullable, length-checked decline_reason column',()=>{
  assert.match(sql,/char_length\(decline_reason\) between 1 and 1000/);
  assert.doesNotMatch(sql,/not null|drop column|update public/i);
 });
+
+test('admin invite details return each decline reason next to the name',async()=>{
+ const tables={
+  assignment_invitations:[
+   {assignment_id:'a1',user_id:'u1',status:'withdrawn',decline_reason:'Urlaub'},
+   {assignment_id:'a1',user_id:'u2',status:'rejected',decline_reason:null},
+   {assignment_id:'a1',user_id:'u3',status:'applied',decline_reason:null},
+   {assignment_id:'a2',user_id:'u1',status:'invited',decline_reason:null},
+  ],
+  user_profiles:[{user_id:'u1',display_name:'Anna'},{user_id:'u2',display_name:'Ben'},{user_id:'u3',display_name:'Cleo'}],
+ };
+ const client={from(table){const f=[];const b={select(){return b},in(col,vals){f.push(r=>vals.includes(r[col]));return b},
+  then(res,rej){return Promise.resolve({data:tables[table].filter(r=>f.every(fn=>fn(r))),error:null}).then(res,rej)}};return b}};
+ const stubs={'next/server':{NextResponse:{json:(body,init)=>({body,status:init?.status||200})}},
+  '@/lib/auth/routeGuards':{requireAdmin:async()=>({ok:true})},
+  '@/lib/supabase/service':{createSupabaseServiceClient:()=>client}};
+ const route=loader(stubs)('app/api/assignments/invites/details/route.ts');
+ const res=await route.GET({url:'http://x/api/assignments/invites/details?ids=a1,a2'});
+ assert.deepEqual(res.body.details.a1.rejected,['Anna','Ben']);
+ assert.deepEqual(res.body.details.a1.rejectedDetails,[{name:'Anna',reason:'Urlaub'},{name:'Ben',reason:null}]);
+ assert.deepEqual(res.body.details.a1.accepted,['Cleo']);
+ assert.deepEqual(res.body.details.a2.rejectedDetails,[]);
+});

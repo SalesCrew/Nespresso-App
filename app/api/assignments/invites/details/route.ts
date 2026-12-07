@@ -22,7 +22,7 @@ export async function GET(req: Request) {
     // Get all invitations for these assignments
     const { data: invites, error: invitesError } = await svc
       .from('assignment_invitations')
-      .select('assignment_id, user_id, status')
+      .select('assignment_id, user_id, status, decline_reason')
       .in('assignment_id', ids)
 
     if (invitesError) {
@@ -50,11 +50,14 @@ export async function GET(req: Request) {
 
     const userMap = new Map((profiles || []).map((p: any) => [p.user_id, p.display_name || 'Unbekannt']))
 
-    // Build details map
-    const details: Record<string, { invited: string[]; accepted: string[]; rejected: string[] }> = {}
+    // Build details map (rejectedDetails adds the promotor's decline reason, if any)
+    const details: Record<string, {
+      invited: string[]; accepted: string[]; rejected: string[]
+      rejectedDetails: { name: string; reason: string | null }[]
+    }> = {}
 
     for (const assignmentId of ids) {
-      details[assignmentId] = { invited: [], accepted: [], rejected: [] }
+      details[assignmentId] = { invited: [], accepted: [], rejected: [], rejectedDetails: [] }
 
       const assignmentInvites = (invites || []).filter((i: any) => i.assignment_id === assignmentId)
 
@@ -72,6 +75,7 @@ export async function GET(req: Request) {
         // Rejected/withdrawn goes into "rejected"
         if (invite.status === 'rejected' || invite.status === 'withdrawn') {
           details[assignmentId].rejected.push(userName)
+          details[assignmentId].rejectedDetails.push({ name: userName, reason: invite.decline_reason || null })
         }
       }
     }

@@ -928,7 +928,7 @@ export default function EinsatzplanPage() {
   // Invite counts per assignment id (for compact list view badges)
   const [inviteCounts, setInviteCounts] = useState<Record<string, { invited: number; accepted: number; rejected: number }>>({});
   // Invite details per assignment id (for hover popups)
-  const [inviteDetails, setInviteDetails] = useState<Record<string, { invited: string[]; accepted: string[]; rejected: string[] }>>({});
+  const [inviteDetails, setInviteDetails] = useState<Record<string, { invited: string[]; accepted: string[]; rejected: string[]; rejectedDetails?: { name: string; reason: string | null }[] }>>({});
   // Hover state for invite popups
   const [hoveredInvite, setHoveredInvite] = useState<{ assignmentId: string; type: 'invited' | 'accepted' | 'rejected' } | null>(null);
   // Function to assign promotion to a promotor
@@ -3882,11 +3882,32 @@ Import EP
                                           {name}
                                         </span>
                                       ))}
-                                      {hoveredInvite.type === 'rejected' && (inviteDetails[einsatz.id]?.rejected || []).map((name, idx) => (
-                                        <span key={idx} className="px-2 py-0.5 bg-red-50 border border-red-200 rounded text-[10px] text-red-700 whitespace-nowrap">
-                                          {name}
-                                        </span>
-                                      ))}
+                                      {hoveredInvite.type === 'rejected' && (() => {
+                                        const entries = inviteDetails[einsatz.id]?.rejectedDetails
+                                          || (inviteDetails[einsatz.id]?.rejected || []).map(name => ({ name, reason: null as string | null }));
+                                        // With decline reasons: one row per promotor, reason under the name.
+                                        if (entries.some(entry => entry.reason)) {
+                                          return (
+                                            <div className="w-full space-y-2">
+                                              {entries.map((entry, idx) => (
+                                                <div key={idx}>
+                                                  <span className="px-2 py-0.5 bg-red-50 border border-red-200 rounded text-[10px] text-red-700 whitespace-nowrap">
+                                                    {entry.name}
+                                                  </span>
+                                                  {entry.reason && (
+                                                    <p className="mt-1 text-[10px] leading-snug text-gray-600 break-words">{entry.reason}</p>
+                                                  )}
+                                                </div>
+                                              ))}
+                                            </div>
+                                          );
+                                        }
+                                        return entries.map((entry, idx) => (
+                                          <span key={idx} className="px-2 py-0.5 bg-red-50 border border-red-200 rounded text-[10px] text-red-700 whitespace-nowrap">
+                                            {entry.name}
+                                          </span>
+                                        ));
+                                      })()}
                                       {((hoveredInvite.type === 'invited' && (!inviteDetails[einsatz.id]?.invited || inviteDetails[einsatz.id].invited.length === 0)) ||
                                         (hoveredInvite.type === 'accepted' && (!inviteDetails[einsatz.id]?.accepted || inviteDetails[einsatz.id].accepted.length === 0)) ||
                                         (hoveredInvite.type === 'rejected' && (!inviteDetails[einsatz.id]?.rejected || inviteDetails[einsatz.id].rejected.length === 0))) && (

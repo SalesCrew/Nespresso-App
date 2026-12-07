@@ -1,6 +1,6 @@
 # SalesCrew / Nespresso app — living engineering reference
 
-Last updated: 7 December 2026. Latest change: Einsatz-Anfragen "Alle annehmen" and a required reason per declined market (`assignment_invitations.decline_reason`).
+Last updated: 7 December 2026. Latest change: decline reasons shown in the admin Einsatzplan "Abgelehnt" popup; before that, Einsatz-Anfragen "Alle annehmen" and a required reason per declined market (`assignment_invitations.decline_reason`).
 
 ## Read this first
 
@@ -70,7 +70,8 @@ Requested from the SIMPL card "Einsätze bestätigen" (Shirin, 6 Oct): promotors
 - `POST /api/assignments/[id]/invites/respond` accepts an optional `reason` with `withdrawn`, trims it to at most 1000 characters, writes it to `assignment_invitations.decline_reason` and returns 404 if the caller has no such invitation. Calls without a reason (buddy tags, older paths) behave as before.
 - Schema: `supabase/migrations/20261207112300_invitation_decline_reason.sql` adds the nullable `decline_reason text` column with a 1–1000 character check. Applied to the live project on 7 Dec 2026 (table had 0 rows); no backfill.
 - Logic lives in `lib/einsatz/inviteDeclineReasons.ts`; tests in `tests/invite-decline-reasons.test.cjs` (grouping, required reasons, route storage/ownership, migration shape).
-- Not included yet: showing the reasons to admins (e.g. the Einsatzplan "Abgelehnt" popup), admin notification on replies, keeping the promotor name on declined shifts until admins confirm, declining all shifts at once (at least one must still be selected), and reasons for unselected replacement dates (Ersatztermine).
+- Admins see the reasons in the admin Einsatzplan: hovering **Abgelehnt** lists each declined promotor with their reason underneath. `GET /api/assignments/invites/details` now also returns `rejectedDetails: { name, reason }[]` per assignment (next to the unchanged `rejected` names). Declines without a reason (admin-rejected, older replies) show the name only, as before.
+- Not included yet: admin notification on replies, keeping the promotor name on declined shifts until admins confirm, declining all shifts at once (at least one must still be selected), and reasons for unselected replacement dates (Ersatztermine).
 
 Verification used an isolated in-memory Supabase stand-in and a copy of the app without production keys (project-context `anfragen-reasons-20261207/`).
 
@@ -203,7 +204,7 @@ The table lists actual exported methods and literal database/storage/RPC referen
 | /api/assignments/invitation-history | GET | invitation_history, assignments, user_profiles |  |
 | /api/assignments/invites/acknowledge-all | POST | assignment_invitations |  |
 | /api/assignments/invites/counts | GET | assignment_invitations |  |
-| /api/assignments/invites/details | GET | assignment_invitations, user_profiles |  |
+| /api/assignments/invites/details | GET | assignment_invitations, user_profiles | Admin only; per assignment invited/accepted/rejected names plus `rejectedDetails` with `decline_reason` |
 | /api/assignments/invites/process-state | GET | assignment_invitations |  |
 | /api/assignments/invites | GET | assignment_invitations, assignments, assignment_participants, user_profiles |  |
 | /api/assignments/invites/unacknowledged-accepted | GET | assignment_invitations, assignment_acknowledgments, assignments |  |
