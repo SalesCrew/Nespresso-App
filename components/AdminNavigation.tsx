@@ -22,6 +22,7 @@ import {
   Check,
   ShieldCheck
 } from "lucide-react";
+import { clearEinsatzplanCache } from "@/lib/einsatz/einsatzplanCache";
 
 interface AdminNavigationProps {
   sidebarOpen: boolean;
@@ -79,6 +80,7 @@ export default function AdminNavigation({ sidebarOpen, setSidebarOpen }: AdminNa
 
   const handleLogout = () => {
     // Add logout logic here
+    clearEinsatzplanCache();
     setShowAdminProfile(false);
     router.push('/auth/salescrew/login');
   };

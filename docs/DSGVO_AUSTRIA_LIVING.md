@@ -307,3 +307,15 @@ Vor jedem produktiven Schema- oder Storage-Schritt:
   Migrationseintrag, RLS, Grants, Policies, private Storage-Buckets,
   `security_invoker`-Views, Funktionsrechte und Cron-Metadaten bestaetigt. Es
   wurden keine produktiven Daten-Smoke-Tests ausgefuehrt.
+- 2026-12-11: Perfect Match neu gebaut. Die alte Route schickte Namen,
+  Telefonnummern und Adressen an OpenAI; jetzt filtert und bewertet der Server,
+  das Modell (`gpt-5.6-luna`) sieht nur pseudonymisierte Zeilen (K1, K2 …) mit
+  Zahlen (km, Einsaetze, Wunschtag), keine Namen oder Kontaktdaten. Fuer
+  Entfernungen werden Marktadressen und Promotor-Postleitzahlen (nie
+  Wohnadressen) ueber OpenStreetMap Nominatim geokodiert und in
+  `public.geo_points` (RLS, keine Client-Rechte) gespeichert. Die Eddie-To-dos
+  im Dashboard schicken nur Zaehlwerte an das Modell; Namen ohne Dienstvertrag
+  werden erst danach lokal angehaengt. Der Einsatzplan-Zwischenspeicher liegt
+  nur im Tab (sessionStorage, 12 h, beim Abmelden geloescht). Offen: Nominatim
+  in die Subprocessor-Liste aufnehmen; OpenAI-Guthaben ist derzeit erschoepft,
+  alle KI-Funktionen laufen bis zur Aufladung regelbasiert.

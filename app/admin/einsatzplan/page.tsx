@@ -51,6 +51,10 @@ import AdminEddieAssistant from "@/components/AdminEddieAssistant";
 import AssignmentPhoto from "@/components/assignment/AssignmentPhoto";
 import PhotoArchiveDialog from "@/components/assignment/PhotoArchiveDialog";
 import AssignmentLocationMap from "@/components/assignment/AssignmentLocationMap";
+import PerfectMatchResults, { type PerfectMatchRecommendation, type PerfectMatchResult } from "@/components/einsatzplan/PerfectMatchResults";
+import InvitationInbox, { type InboxConfirmed } from "@/components/einsatzplan/InvitationInbox";
+import { readEinsatzplanCache, writeEinsatzplanCache } from "@/lib/einsatz/einsatzplanCache";
+import type { InviteSummary } from "@/lib/einsatz/einsatzplanSnapshot";
 import { normalizeForMatch } from "@/lib/matchers/marketMatcher";
 
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
@@ -325,6 +329,11 @@ export default function EinsatzplanPage() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [expandedRecommendations, setExpandedRecommendations] = useState<Set<string>>(new Set());
+  const [aiResult, setAiResult] = useState<PerfectMatchResult | null>(null);
+  const [aiInvited, setAiInvited] = useState<Set<string>>(new Set());
+  const [aiAssignedId, setAiAssignedId] = useState<string | null>(null);
+  const [aiBusyId, setAiBusyId] = useState<string | null>(null);
+  const perfectMatchRef = useRef<HTMLDivElement>(null);
   
   // Bulk Assignment (Massenverplanung) state
   const [bulkAssignmentMode, setBulkAssignmentMode] = useState(false);
@@ -333,6 +342,8 @@ export default function EinsatzplanPage() {
   
   // Assignments loading state  
   const [assignmentsLoading, setAssignmentsLoading] = useState(true); // Start loading immediately
+  // True once the list shows data (from the tab cache or the server); later refreshes run without the skeleton.
+  const einsatzplanLoadedRef = useRef(false);
   
   // Markets view states
   const [marketsData, setMarketsData] = useState<any[]>([]);
@@ -1016,11 +1027,14 @@ export default function EinsatzplanPage() {
 
     setAiLoading(true);
     setAiError(null);
+    setAiResult(null);
+    setAiInvited(new Set());
+    setAiAssignedId(null);
 
     try {
-      const requestBody = { 
+      const requestBody = {
         assignmentId: assignmentId,
-        maxRecommendations: 6 
+        maxRecommendations: 10
       };
 
       const response = await fetch('/api/ai/recommend-promotors', {
@@ -1036,8 +1050,9 @@ export default function EinsatzplanPage() {
       }
 
       const data = await response.json();
-      
+
       setAiRecommendations(data.recommendations || []);
+      setAiResult({ ...data, assignmentId, recommendations: data.recommendations || [] });
     } catch (err: any) {
       console.error('❌ [CLIENT] AI request failed:', err);
       setAiError(err.message || 'Unbekannter Fehler');
@@ -1045,6 +1060,71 @@ export default function EinsatzplanPage() {
     } finally {
       setAiLoading(false);
     }
+  };
+
+  // Perfect Match: send Anfragen to one or more recommended promotors.
+  const perfectMatchInvite = async (recommendations: PerfectMatchRecommendation[]) => {
+    const assignmentId = aiResult?.assignmentId;
+    if (!assignmentId || recommendations.length === 0) return;
+    setAiBusyId(recommendations[0].promotorId);
+    try {
+      const einsatz = einsatzplanData.find((item: any) => item.id === assignmentId);
+      const res = await fetch('/api/assignments/bulk-invite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignment_ids: [assignmentId],
+          promotor_ids: recommendations.map(rec => rec.promotorId),
+          buddy: false,
+          is_buddy_tag: einsatz?.status === 'Verplant',
+        }),
+      });
+      if (!res.ok) throw new Error('Anfrage konnte nicht gesendet werden');
+      setAiInvited(prev => new Set([...prev, ...recommendations.map(rec => rec.promotorId)]));
+      loadInvitationHistory();
+      refreshInviteSummary();
+    } catch (err: any) {
+      setAiError(err?.message || 'Anfrage konnte nicht gesendet werden');
+    } finally {
+      setAiBusyId(null);
+    }
+  };
+
+  // Perfect Match: assign directly (same calls as Massenverplanung).
+  const perfectMatchAssign = async (recommendation: PerfectMatchRecommendation) => {
+    const assignmentId = aiResult?.assignmentId;
+    if (!assignmentId) return;
+    setAiBusyId(recommendation.promotorId);
+    try {
+      await bulkAssignPromotor(assignmentId, recommendation.promotorName, recommendation.promotorId);
+      setAiAssignedId(recommendation.promotorId);
+    } finally {
+      setAiBusyId(null);
+    }
+  };
+
+  // Rückmeldungen: reflect confirmations in the list without a full reload.
+  const handleInboxConfirmed = (confirmed: InboxConfirmed[]) => {
+    if (confirmed.length === 0) return;
+    const byAssignment = new Map(confirmed.map(item => [item.assignmentId, item]));
+    setEinsatzplanData(prev => prev.map((item: any) => {
+      const hit = byAssignment.get(item.id);
+      if (!hit) return item;
+      return hit.kind === 'buddy'
+        ? { ...item, buddy_user_id: hit.userId, buddy_name: hit.name, status: 'Buddy Tag' }
+        : { ...item, promotor: hit.name, promotorId: hit.userId, status: 'Verplant' };
+    }));
+    refreshInviteSummary();
+  };
+
+  // Rückmeldungen: open Perfect Match for a declined Einsatz.
+  const findReplacement = (assignmentId: string) => {
+    const einsatz = einsatzplanData.find((item: any) => item.id === assignmentId);
+    setBulkAssignmentMode(false);
+    setAiMode(true);
+    if (einsatz) setSelectedEinsatz(einsatz);
+    fetchAiRecommendations(assignmentId);
+    perfectMatchRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
   // Function to assign buddy to promotion
@@ -2390,6 +2470,7 @@ export default function EinsatzplanPage() {
       });
       
       if (res.ok) {
+        refreshInviteSummary();
         setShowReplacementModal(false);
         setDeclinedPromotor(null);
         setSelectedReplacementAssignments([]);
@@ -2597,29 +2678,28 @@ export default function EinsatzplanPage() {
   });
   }, [einsatzplanData, regionFilter, plzFilter, promotorFilter, statusFilter, marketFilter, hideVerplant, dateFilter, selectedWeeks, selectedDates, dateRange]);
 
-  // Load invite counts and details for the currently filtered list
+  // Invite counts/names come with the Einsatzplan snapshot (one request for all
+  // Einsätze instead of one per filter change). Refreshed after sending
+  // Anfragen and every minute while the tab is visible.
+  const applyInviteSummary = (invites: InviteSummary | null | undefined) => {
+    if (!invites) return;
+    setInviteCounts(invites.counts || {});
+    setInviteDetails(invites.details || {});
+  };
+  const refreshInviteSummary = async () => {
+    try {
+      const res = await fetch('/api/admin/einsatzplan?part=invites', { cache: 'no-store' });
+      if (!res.ok) return;
+      const body = await res.json().catch(() => null);
+      applyInviteSummary(body?.invites);
+    } catch {}
+  };
   useEffect(() => {
-    const loadInvitesData = async () => {
-      try {
-        const ids = filteredEinsatzplan.map((i: any) => i.id);
-        if (ids.length === 0) return;
-        
-        const qs = new URLSearchParams({ ids: ids.join(',') }).toString();
-        
-        // Fetch counts
-        const countsRes = await fetch(`/api/assignments/invites/counts?${qs}`, { cache: 'no-store' });
-        const { counts } = await countsRes.json().catch(() => ({ counts: {} }));
-        setInviteCounts(counts || {});
-        
-        // Fetch details (promotor names)
-        const detailsRes = await fetch(`/api/assignments/invites/details?${qs}`, { cache: 'no-store' });
-        const { details } = await detailsRes.json().catch(() => ({ details: {} }));
-        setInviteDetails(details || {});
-      } catch {}
-    };
-    
-    loadInvitesData();
-  }, [filteredEinsatzplan]);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') refreshInviteSummary();
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Debug logging removed for performance
 
@@ -2639,174 +2719,151 @@ export default function EinsatzplanPage() {
     };
   }, [filteredEinsatzplan]);
 
-  const loadAssignments = async (skipFilters = false) => {
-    const startTime = Date.now(); // Track loading start time
-    try {
-      setAssignmentsLoading(true);
-      const params = new URLSearchParams();
-      // Only apply filters if not skipping (e.g., after import we want to see all)
-      if (!skipFilters) {
-        if (dateRange.start) params.set('from', new Date(dateRange.start).toISOString());
-        if (dateRange.end) params.set('to', new Date(dateRange.end).toISOString());
-        if (regionFilter && regionFilter !== 'ALLE') params.set('region', regionFilter);
-        if (statusFilter) params.set('status', statusFilter);
+  // Maps snapshot rows to the list items the Einsatzplan renders.
+  const mapAssignmentRows = (rows: any[]) => rows.map((r) => {
+      const startIso: string = r.start_ts || ''
+      const endIso: string = r.end_ts || r.start_ts || ''
+      const timeStart = startIso ? startIso.substring(11, 16) : '09:30'
+      const timeEnd = endIso ? endIso.substring(11, 16) : ''
+      const timeText = timeEnd ? `${timeStart}-${timeEnd}` : timeStart
+
+      const trackingStatus = (r.tracking_status || '').toLowerCase()
+      const actualStart = r.tracking_actual_start_time ? r.tracking_actual_start_time.substring(11, 16) : null
+      const actualEnd = r.tracking_actual_end_time ? r.tracking_actual_end_time.substring(11, 16) : null
+
+      const mapSpecialStatus = (value: string) => (
+        value === 'krankenstand' ? 'Krankenstand' :
+        value === 'notfall' ? 'Sonderfall' :
+        value === 'urlaub' ? 'Urlaub' :
+        value === 'zeitausgleich' ? 'Zeitausgleich' :
+        value === 'markierte' ? 'Markierte' :
+        value === 'bestätigt' ? 'Bestätigt' :
+        value === 'geplant' ? 'Geplant' :
+        value
+      )
+
+      const defaultStatus = (r.buddy_name || r.buddy_display_name || r.buddy_user_id) ? 'Buddy Tag' :
+        (r.status === 'assigned' ? 'Verplant' :
+          r.status === 'buddy_tag' ? 'Buddy Tag' :
+            r.status === 'open' ? 'Offen' :
+              (r.status || 'Offen'))
+
+      let statusLabel: string
+      if (r.special_status) {
+        statusLabel = mapSpecialStatus(r.special_status)
+      } else if (['krankenstand', 'urlaub', 'zeitausgleich', 'notfall'].includes(trackingStatus)) {
+        statusLabel = mapSpecialStatus(trackingStatus)
+      } else if (trackingStatus === 'beendet') {
+        statusLabel = 'Beendet'
+      } else if (trackingStatus === 'gestartet') {
+        statusLabel = 'Gestartet'
+      } else if (trackingStatus === 'verspätet') {
+        statusLabel = 'Verspätet'
+      } else {
+        statusLabel = defaultStatus
       }
-      const res = await fetch(`/api/assignments?${params.toString()}`, { cache: 'no-store' });
+
+      return {
+        id: r.id,
+        type: r.type || 'promotion',
+        date: r.start_ts ? new Date(r.start_ts).toISOString().slice(0,10) : '',
+        time: timeText,
+        city: r.city || r.location_text || '',
+        address: r.location_text || '',
+        planStart: timeStart,
+        planEnd: timeEnd,
+        actualStart,
+        actualEnd,
+        plz: r.postal_code || '',
+        region: r.region || getRegionFromPLZ(String(r.postal_code || '')),
+        status: statusLabel,
+        tracking_status: trackingStatus || null,
+        promotor: r.lead_name || (r.status === 'assigned' ? 'Verplant' : ''),
+        promotorId: r.lead_user_id,
+        buddy_name: r.buddy_name || r.buddy_display_name,
+        buddy_user_id: r.buddy_user_id,
+        promotionCount: 1,
+        promotorCount: 0,
+        promotions: [{ id: r.id }],
+        notes: r.tracking_notes || r.notes || '',
+        special_status: r.special_status || null,
+        market: r.location_text || '',
+        matched_market_id: (r as any).matched_market_id || null,
+        early_start_reason: r.tracking_early_start_reason || null,
+        minutes_early_start: r.tracking_minutes_early_start ?? null,
+        early_end_reason: r.tracking_early_end_reason || null,
+        minutes_early_end: r.tracking_minutes_early_end ?? null,
+        foto_maschine_url: r.tracking_foto_maschine_url || null,
+        foto_kapsellade_url: r.tracking_foto_kapsellade_url || null,
+        foto_pos_gesamt_url: r.tracking_foto_pos_gesamt_url || null,
+        foto_extra_url: r.tracking_foto_extra_url || null,
+      }
+    });
+
+  const applyEinsatzplanSnapshot = (rows: any[], invites: InviteSummary | null | undefined, finishedToday?: Set<string>) => {
+    let mapped = mapAssignmentRows(rows);
+    // Today's tracking overlay: only switch finished Einsätze to "Beendet".
+    if (finishedToday && finishedToday.size > 0) {
+      mapped = mapped.map(item => finishedToday.has(item.id) ? { ...item, status: 'Beendet' } : item);
+    }
+    setEinsatzplanData(mapped);
+    const markets = new Set<string>();
+    rows.forEach((r: any) => {
+      const market = (r.location_text || '').trim();
+      if (market) markets.add(market);
+    });
+    setMarketsList(Array.from(markets).sort());
+    applyInviteSummary(invites);
+    einsatzplanLoadedRef.current = true;
+  };
+
+  // One request for the whole list (server builds it in a single database call),
+  // today's tracking status in parallel. A refresh keeps the current list on
+  // screen instead of showing the skeleton again.
+  const loadAssignments = async (_skipFilters = false) => {
+    if (!einsatzplanLoadedRef.current) setAssignmentsLoading(true);
+    try {
+      const [res, todayRes] = await Promise.all([
+        fetch('/api/admin/einsatzplan', { cache: 'no-store' }),
+        fetch('/api/assignments/today', { cache: 'no-store' }).catch(() => null),
+      ]);
       if (!res.ok) {
         const t = await res.text();
         throw new Error(`Laden fehlgeschlagen: ${res.status} ${t}`);
       }
       const j = await res.json();
       const rows: any[] = Array.isArray(j.assignments) ? j.assignments : [];
-      if (rows.length > 0) {
-      }
-      const mapped = rows.map((r) => {
-        const startIso: string = r.start_ts || ''
-        const endIso: string = r.end_ts || r.start_ts || ''
-        const timeStart = startIso ? startIso.substring(11, 16) : '09:30'
-        const timeEnd = endIso ? endIso.substring(11, 16) : ''
-        const timeText = timeEnd ? `${timeStart}-${timeEnd}` : timeStart
-
-        const trackingStatus = (r.tracking_status || '').toLowerCase()
-        const actualStart = r.tracking_actual_start_time ? r.tracking_actual_start_time.substring(11, 16) : null
-        const actualEnd = r.tracking_actual_end_time ? r.tracking_actual_end_time.substring(11, 16) : null
-
-        const mapSpecialStatus = (value: string) => (
-          value === 'krankenstand' ? 'Krankenstand' :
-          value === 'notfall' ? 'Sonderfall' :
-          value === 'urlaub' ? 'Urlaub' :
-          value === 'zeitausgleich' ? 'Zeitausgleich' :
-          value === 'markierte' ? 'Markierte' :
-          value === 'bestätigt' ? 'Bestätigt' :
-          value === 'geplant' ? 'Geplant' :
-          value
-        )
-
-        const defaultStatus = (r.buddy_name || r.buddy_display_name || r.buddy_user_id) ? 'Buddy Tag' :
-          (r.status === 'assigned' ? 'Verplant' :
-            r.status === 'buddy_tag' ? 'Buddy Tag' :
-              r.status === 'open' ? 'Offen' :
-                (r.status || 'Offen'))
-
-        let statusLabel: string
-        if (r.special_status) {
-          statusLabel = mapSpecialStatus(r.special_status)
-        } else if (['krankenstand', 'urlaub', 'zeitausgleich', 'notfall'].includes(trackingStatus)) {
-          statusLabel = mapSpecialStatus(trackingStatus)
-        } else if (trackingStatus === 'beendet') {
-          statusLabel = 'Beendet'
-        } else if (trackingStatus === 'gestartet') {
-          statusLabel = 'Gestartet'
-        } else if (trackingStatus === 'verspätet') {
-          statusLabel = 'Verspätet'
-        } else {
-          statusLabel = defaultStatus
-        }
-
-        return {
-          id: r.id,
-          type: r.type || 'promotion',
-          date: r.start_ts ? new Date(r.start_ts).toISOString().slice(0,10) : '',
-          time: timeText,
-          city: r.city || r.location_text || '',
-          address: r.location_text || '',
-          planStart: timeStart,
-          planEnd: timeEnd,
-          actualStart,
-          actualEnd,
-          plz: r.postal_code || '',
-          region: r.region || getRegionFromPLZ(String(r.postal_code || '')),
-          status: statusLabel,
-          tracking_status: trackingStatus || null,
-          promotor: r.lead_name || (r.status === 'assigned' ? 'Verplant' : ''),
-          promotorId: r.lead_user_id,
-          buddy_name: r.buddy_name || r.buddy_display_name,
-          buddy_user_id: r.buddy_user_id,
-          promotionCount: 1,
-          promotorCount: 0,
-          promotions: [{ id: r.id }],
-          notes: r.tracking_notes || r.notes || '',
-          special_status: r.special_status || null,
-          market: r.location_text || '',
-          matched_market_id: (r as any).matched_market_id || null,
-          early_start_reason: r.tracking_early_start_reason || null,
-          minutes_early_start: r.tracking_minutes_early_start ?? null,
-          early_end_reason: r.tracking_early_end_reason || null,
-          minutes_early_end: r.tracking_minutes_early_end ?? null,
-          foto_maschine_url: r.tracking_foto_maschine_url || null,
-          foto_kapsellade_url: r.tracking_foto_kapsellade_url || null,
-          foto_pos_gesamt_url: r.tracking_foto_pos_gesamt_url || null,
-          foto_extra_url: r.tracking_foto_extra_url || null,
-        }
-      });
-      
-      // Overlay today's tracking status for finished assignments to show proper coloring (e.g., "beendet")
-      let mappedWithToday = mapped;
+      const finishedToday = new Set<string>();
       try {
-        const todayRes = await fetch('/api/assignments/today', { cache: 'no-store' });
-        if (todayRes.ok) {
+        if (todayRes?.ok) {
           const todayJson = await todayRes.json().catch(() => ({}));
-          const todayAssignments: Array<{ assignment_id: string; display_status?: string }> = Array.isArray(todayJson.assignments) ? todayJson.assignments : [];
-          if (todayAssignments.length > 0) {
-            const todayMap = new Map(todayAssignments.map(a => [a.assignment_id, (a.display_status || '').toLowerCase()]));
-            mappedWithToday = mapped.map(item => {
-              const ds = todayMap.get(item.id);
-              // Only override to Beendet; leave other statuses as-is to avoid side effects
-              if (ds === 'beendet') {
-                return { ...item, status: 'Beendet' };
-              }
-              return item;
-            });
+          for (const a of Array.isArray(todayJson.assignments) ? todayJson.assignments : []) {
+            if (String(a?.display_status || '').toLowerCase() === 'beendet') finishedToday.add(a.assignment_id);
           }
         }
       } catch {}
-      
-
-      
-      // Check for duplicate IDs before setting state
-      const ids = mapped.map(m => m.id);
-      const uniqueIds = new Set(ids);
-      if (ids.length !== uniqueIds.size) {
-        console.error('⚠️ DUPLICATE IDs detected in fetched data!', {
-          total: ids.length,
-          unique: uniqueIds.size,
-          duplicates: ids.filter((id, index) => ids.indexOf(id) !== index)
-        });
-      }
-      
-      // Check for Sept 2 assignments specifically
-      const sept2Assignments = mapped.filter(m => m.date.includes('2025-09-02'));
-      
-      setEinsatzplanData(mappedWithToday);
-      
-      // Extract unique markets from assignments (using location_text)
-      const markets = new Set<string>();
-      rows.forEach((r: any) => {
-        const market = r.location_text || '';
-        if (market && market.trim()) {
-          markets.add(market.trim());
-        }
-      });
-      setMarketsList(Array.from(markets).sort());
+      applyEinsatzplanSnapshot(rows, j.invites, finishedToday);
+      writeEinsatzplanCache({ assignments: rows, invites: j.invites || null });
     } catch (e: any) {
       console.error('🔴 loadAssignments error:', e);
-      alert(e?.message || 'Fehler beim Laden der Einsätze');
+      if (!einsatzplanLoadedRef.current) alert(e?.message || 'Fehler beim Laden der Einsätze');
     } finally {
-      // Ensure minimum loading time to show beautiful skeletons
-      const elapsedTime = Date.now() - startTime;
-      const minLoadingTime = 600; // 0.6 seconds - enough to see skeletons without being annoying
-      const remainingTime = Math.max(0, minLoadingTime - elapsedTime);
-      
-      setTimeout(() => {
-        setAssignmentsLoading(false);
-      }, remainingTime);
+      setAssignmentsLoading(false);
     }
   };
 
-  useEffect(() => { 
-    loadAssignments(true); 
+  useEffect(() => {
+    let cancelled = false;
+    // Show the last snapshot of this tab right away, then refresh.
+    readEinsatzplanCache().then((cached) => {
+      if (cancelled || !cached || einsatzplanLoadedRef.current) return;
+      applyEinsatzplanSnapshot(cached.assignments, cached.invites);
+      setAssignmentsLoading(false);
+    });
+    loadAssignments(true);
     loadMarkets();
     loadPromotorsList();
+    return () => { cancelled = true; };
   }, []);
 
   // (Batch auto-match effect below handles matching on refresh)
@@ -4098,9 +4155,9 @@ Import EP
               </Card>
             </div>
             {/* Smaller Card - Right Side */}
-            <div className="w-80 flex items-center">
+            <div className="w-80 flex items-start" ref={perfectMatchRef}>
               <Card 
-                className="border-0 h-80 w-full"
+                className="border-0 h-[600px] w-full"
                 style={{
                   background: 'linear-gradient(135deg, #ffffff 0%, rgba(34, 197, 94, 0.003) 50%, rgba(22, 163, 74, 0.005) 100%)',
                   boxShadow: '0 4px 20px -2px rgba(255, 133, 82, 0.06), 0 2px 8px -1px rgba(255, 185, 151, 0.04), 0 8px 32px -4px rgba(255, 133, 82, 0.03)'
@@ -4156,6 +4213,7 @@ Import EP
                           setAiMode(newAiMode);
                           if (!aiMode) {
                             setAiRecommendations([]);
+                            setAiResult(null);
                             setAiError(null);
                           } else {
                           }
@@ -4241,159 +4299,23 @@ Import EP
                         </div>
                       </div>
                     ) : aiMode ? (
-                      /* AI Mode Content */
-                      <div className="space-y-2">
-                        {aiError && (
-                          <div className="text-red-600 text-sm p-2 bg-red-50 rounded">
-                            {aiError}
-                          </div>
-                        )}
-
-                        {aiLoading ? (
-                          <div className="flex items-center justify-center py-16">
-                            <div className="relative h-10 w-10">
-                              <div className="absolute inset-0 rounded-full border border-gray-200"></div>
-                              <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-green-500 animate-spin" style={{ animationDuration: '900ms' }}></div>
-                            </div>
-                            <span className="ml-3 text-sm text-gray-600">AI analysiert…</span>
-                          </div>
-                        ) : aiRecommendations.length > 0 ? (
-                          aiRecommendations.map((rec: any, index: number) => {
-                            const getConfidenceColor = (confidence: number) => {
-                              if (confidence >= 0.8) return 'text-green-600 bg-green-50 border border-green-200/40';
-                              if (confidence >= 0.6) return 'text-yellow-600 bg-yellow-50 border border-green-200/40';
-                              return 'text-red-600 bg-red-50 border border-green-200/40';
-                            };
-
-                            const getRankColor = (rank: number) => {
-                              if (rank === 1) return 'text-white';
-                              if (rank === 2) return 'text-white';
-                              if (rank === 3) return 'text-white';
-                              return 'bg-gradient-to-br from-blue-500 to-indigo-600 text-white';
-                            };
-
-                            const getRankStyle = (rank: number) => {
-                              if (rank === 1) return { background: 'linear-gradient(135deg, #EEB34B 0%, #FFED99 25%, #FCD33D 50%, #FAF995 75%, #EFC253 100%)' };
-                              if (rank === 2) return { background: 'linear-gradient(135deg, #DEDFE1 0%, #BCBDC1 25%, #ECEEED 75%, #B6BCBC 100%)' };
-                              if (rank === 3) return { background: 'linear-gradient(135deg, #BD965D 0%, #99774A 25%, #DEBF93 75%, #AC9071 100%)' };
-                              return {};
-                            };
-
-                            const isExpanded = expandedRecommendations.has(rec.keyword);
-
-                            return (
-                              <div
-                                key={rec.keyword}
-                                onClick={() => {
-                                  if (selectedEinsatz) {
-                                    assignPromotionToPromotor(rec.promotorName, rec.promotorId);
-                                    setEditingEinsatz({ ...selectedEinsatz, promotor: rec.promotorName, promotorId: rec.promotorId, status: 'Verplant' });
-                                  }
-                                }}
-                                className={`p-3 rounded-lg border border-gray-100 cursor-pointer transition-all bg-white relative overflow-hidden ${
-                                  rec.rank === 1 ? 'hover:bg-gradient-to-r hover:from-yellow-50/60 hover:to-amber-50/60 hover:border-yellow-200/80' :
-                                  rec.rank === 2 ? 'hover:bg-gradient-to-r hover:from-gray-50/60 hover:to-slate-50/60 hover:border-gray-200/80' :
-                                  rec.rank === 3 ? 'hover:bg-gradient-to-r hover:from-amber-50/60 hover:to-orange-50/60 hover:border-amber-200/80' :
-                                  'hover:bg-gradient-to-r hover:from-blue-50/60 hover:to-indigo-50/60 hover:border-blue-200/80'
-                                }`}
-                              >
-                                <div className="flex items-center space-x-3 h-12 relative">
-                                  {/* Rank Badge - Clickable */}
-                                  <div 
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      const newExpanded = new Set(expandedRecommendations);
-                                      if (newExpanded.has(rec.keyword)) {
-                                        newExpanded.delete(rec.keyword);
-                                      } else {
-                                        newExpanded.add(rec.keyword);
-                                      }
-                                      setExpandedRecommendations(newExpanded);
-                                    }}
-                                    className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold cursor-pointer flex-shrink-0 ${getRankColor(rec.rank)}`}
-                                    style={getRankStyle(rec.rank)}
-                                  >
-                                    {rec.rank}
-                                  </div>
-
-                                  {/* Content Area - Both states remain in DOM */}
-                                  <div className="flex-1 relative h-full">
-                                  {/* Promotor Info */}
-                                    <div 
-                                      className="absolute inset-0 flex items-center space-x-3"
-                                      style={{
-                                        transform: isExpanded ? 'translateX(-120%)' : 'translateX(0)',
-                                        opacity: isExpanded ? 0 : 1,
-                                        transition: 'all 0.3s ease-out',
-                                        pointerEvents: isExpanded ? 'none' : 'auto'
-                                      }}
-                                    >
-                                  <div className="flex-1 min-w-0">
-                                    <div className="flex items-center mb-1">
-                                      <User className="h-3 w-3 text-gray-400 mr-1 flex-shrink-0" />
-                                      <span className="font-medium text-gray-900 text-sm truncate">
-                                        {rec.promotorName}
-                                      </span>
-                                    </div>
-                                    {rec.phone && (
-                                      <div className="text-xs text-gray-600" style={{ opacity: 0.7 }}>
-                                        {rec.phone}
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  {/* Confidence - Right side */}
-                                  <div className="flex-shrink-0">
-                                    <span className={`text-xs px-2 py-1 rounded-full font-medium ${getConfidenceColor(rec.confidence)}`}>
-                                      {Math.round(rec.confidence * 100)}%
-                                    </span>
-                                      </div>
-                                    </div>
-
-                                    {/* Reasoning Text */}
-                                    <div 
-                                      ref={(el) => {
-                                        if (el && isExpanded) {
-                                          // Auto-scroll during typing animation
-                                          const scrollInterval = setInterval(() => {
-                                            el.scrollTop = el.scrollHeight;
-                                          }, 50);
-                                          setTimeout(() => clearInterval(scrollInterval), (rec.reasoning?.length || 0) * 25 + 500);
-                                        }
-                                      }}
-                                      className="absolute inset-0 text-xs text-gray-600 overflow-y-auto no-scrollbar flex items-center"
-                                      style={{ 
-                                        opacity: isExpanded ? 1 : 0,
-                                        transition: isExpanded ? 'opacity 0.4s ease-in 0.3s' : 'opacity 0.2s ease-out',
-                                        pointerEvents: isExpanded ? 'auto' : 'none',
-                                        lineHeight: '1.4'
-                                      }}
-                                    >
-                                      <div className="w-full">
-                                        <TypingText text={rec.reasoning || ''} isTyping={isExpanded} />
-                                      </div>
-                                    </div>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })
-                        ) : (
-                          <div className="text-center py-8">
-                            <Brain className="h-8 w-8 text-gray-300 mx-auto mb-3 opacity-50" />
-                            <p className="text-sm font-medium text-gray-600 mb-1">Einsatz auswählen</p>
-                            <p className="text-xs text-gray-400">Klicken Sie auf eine Promotion für AI-Empfehlungen</p>
-                          </div>
-                        )}
-                      </div>
+                      <PerfectMatchResults
+                        loading={aiLoading}
+                        error={aiError}
+                        result={aiResult}
+                        invited={aiInvited}
+                        assignedId={aiAssignedId}
+                        busyId={aiBusyId}
+                        onInvite={perfectMatchInvite}
+                        onAssign={perfectMatchAssign}
+                      />
                     ) : (
-                      /* Normal Mode - No Content */
-                      <div className="flex items-center justify-center py-16">
+                      /* Normal Mode - explain how to start */
+                      <div className="flex items-center justify-center py-16 px-4">
                         <div className="text-center">
-                          <div className="text-gray-400 text-sm">
-                            <Sparkles className="h-8 w-8 mx-auto mb-2 opacity-50" />
-                            <p>Klicken Sie auf eine Promotion für AI-Empfehlungen</p>
-                          </div>
+                          <Sparkles className="h-7 w-7 mx-auto mb-3 text-gray-300" />
+                          <p className="text-sm font-medium text-gray-600 mb-1">Perfect Match</p>
+                          <p className="text-xs text-gray-400 leading-relaxed">Klicke oben auf das Gehirn und dann auf einen Einsatz: du bekommst die besten freien Promotoren in der Nähe.</p>
                         </div>
                       </div>
                     )}
@@ -4605,6 +4527,7 @@ Import EP
                               if (res.ok) {
                                 // Reload history from database
                                 await loadInvitationHistory();
+                                refreshInviteSummary();
                               }
                             } catch (error) {
                               console.error('Failed to send invitations:', error);
@@ -4679,6 +4602,10 @@ Import EP
                 </div>
               </CardContent>
             </Card>
+          </div>
+          {/* Rückmeldungen: quick confirm of accepted/declined Anfragen */}
+          <div className="mt-8">
+            <InvitationInbox onConfirmed={handleInboxConfirmed} onFindReplacement={findReplacement} />
           </div>
           </>
           ) : (
