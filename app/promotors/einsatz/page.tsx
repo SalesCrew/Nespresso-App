@@ -1787,6 +1787,23 @@ const loadProcessState = async () => {
     await submitInviteResponses(declineDraft.selectedIds, declineReasons);
   };
 
+  // Back to the selection without sending anything. The picks stay as they
+  // were and typed reasons are kept for when "Auswählen" is pressed again.
+  const handleBackToSelection = () => {
+    if (isSubmittingInvites) return;
+    setDeclineDraft(null);
+    setInviteSubmitError(null);
+  };
+
+  useEffect(() => {
+    if (!declineDraft) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') handleBackToSelection();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [declineDraft, isSubmittingInvites]);
+
   const handleNewSubmitReplacements = async () => {
     try {
       // First, mark the original rejected invitations as 'rejected_handled'
@@ -3595,7 +3612,7 @@ const loadProcessState = async () => {
         </>
       )}
 
-      {/* Decline reasons: stays open until every market that was not taken has a reason */}
+      {/* Decline reasons: nothing is sent until every market that was not taken has a reason; "Zurück" returns to the selection */}
       {declineDraft && (() => {
         const missing = missingReasonKeys(declineDraft.groups, declineReasons);
         const done = declineDraft.groups.length - missing.length;
@@ -3670,13 +3687,25 @@ const loadProcessState = async () => {
                 <p className="mb-3 text-center text-xs text-gray-500 dark:text-gray-400">
                   {done} von {declineDraft.groups.length} {declineDraft.groups.length === 1 ? 'Markt' : 'Märkten'} begründet
                 </p>
-                <Button
-                  onClick={handleSubmitDeclineReasons}
-                  disabled={missing.length > 0 || isSubmittingInvites}
-                  className="w-full bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {isSubmittingInvites ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Absenden'}
-                </Button>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={handleBackToSelection}
+                    disabled={isSubmittingInvites}
+                    className="shrink-0 border-gray-200 text-gray-700 dark:border-gray-700 dark:text-gray-200"
+                  >
+                    <ArrowLeft className="mr-1.5 h-4 w-4" />
+                    Zurück
+                  </Button>
+                  <Button
+                    onClick={handleSubmitDeclineReasons}
+                    disabled={missing.length > 0 || isSubmittingInvites}
+                    className="flex-1 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isSubmittingInvites ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Absenden'}
+                  </Button>
+                </div>
               </div>
             </div>
           </>

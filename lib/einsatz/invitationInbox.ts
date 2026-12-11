@@ -136,7 +136,9 @@ export function buildInbox(input: {
   const accepted = [...groups.values()].map((group) => ({
     ...group,
     items: group.items.sort((left, right) => left.start.localeCompare(right.start)),
-    confirmable: group.items.filter((item) => item.blockReason === null).length,
+    // Contested slots stay in the block (first confirmation wins, the others
+    // leave the list); only Einsätze that are already staffed are left out.
+    confirmable: group.items.filter((item) => item.blockReason !== "staffed").length,
   })).sort((left, right) => byTimeDesc(left.latestResponse, right.latestResponse));
 
   const declined: DeclinedItem[] = input.invitations
@@ -171,4 +173,69 @@ export function buildInbox(input: {
 // Vienna calendar date (assignments are compared by their stored wall-clock day).
 export function viennaTodayKey(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Vienna", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+}
+
+// ---- Client-side view helpers (pure, shared with tests) ----
+
+type LiveItem = Pick<InboxItem, "assignmentId" | "userId" | "kind" | "staffed"> & {
+  competitors: number;
+  blockReason: InboxItem["blockReason"];
+};
+type LiveGroup<T extends LiveItem> = { items: T[]; confirmable: number };
+type LiveDeclined = Pick<DeclinedItem, "assignmentId" | "userId" | "staffed">;
+type ActionRef = { assignmentId: string; userId: string; kind?: "lead" | "buddy" };
+
+// One Einsatz has one lead and one buddy slot.
+export const slotKey = (item: { assignmentId: string; kind?: "lead" | "buddy" }) => `${item.assignmentId}:${item.kind || "lead"}`;
+const personKey = (item: { assignmentId: string; userId: string }) => `${item.assignmentId}:${item.userId}`;
+
+// Recomputes "N Zusagen" / "Schon besetzt" from what is currently listed, so a
+// confirmation or decline elsewhere in the list updates every card at once.
+export function withLiveBlockReasons<T extends LiveItem, G extends LiveGroup<T>>(groups: G[]): G[] {
+  const perSlot = new Map<string, number>();
+  for (const group of groups) for (const item of group.items) perSlot.set(slotKey(item), (perSlot.get(slotKey(item)) || 0) + 1);
+  return groups.map((group) => {
+    const items = group.items.map((item) => {
+      const competitors = (perSlot.get(slotKey(item)) || 1) - 1;
+      const blockReason: InboxItem["blockReason"] = item.staffed ? "staffed" : competitors > 0 ? "contested" : null;
+      return { ...item, competitors, blockReason };
+    });
+    return { ...group, items, confirmable: items.filter((item) => item.blockReason !== "staffed").length };
+  });
+}
+
+// After a confirm: the confirmed Zusagen leave the list, other people's Zusagen
+// for the same slot leave too (the server rejected them), slots that turned out
+// to be taken are marked staffed, and Absagen for filled slots say so.
+export function applyConfirmResults<T extends LiveItem, G extends LiveGroup<T> & { userId: string }, D extends LiveDeclined>(
+  data: { accepted: G[]; declined: D[] },
+  confirmed: ActionRef[],
+  staffed: ActionRef[]
+): { accepted: G[]; declined: D[] } {
+  const confirmedPeople = new Set(confirmed.map(personKey));
+  const filledSlots = new Set(confirmed.map(slotKey));
+  const takenSlots = new Set(staffed.map(slotKey));
+  const filledAssignments = new Set([...confirmed, ...staffed].map((item) => item.assignmentId));
+  const accepted = data.accepted
+    .map((group) => ({
+      ...group,
+      items: group.items
+        .filter((item) => !confirmedPeople.has(personKey(item)) && !filledSlots.has(slotKey(item)))
+        .map((item) => (takenSlots.has(slotKey(item)) ? { ...item, staffed: true } : item)),
+    }))
+    .filter((group) => group.items.length > 0);
+  const declined = data.declined.map((item) => (filledAssignments.has(item.assignmentId) ? { ...item, staffed: true } : item));
+  return { accepted: withLiveBlockReasons<T, G>(accepted), declined };
+}
+
+// Removes handled rows (declined Zusagen, dismissed Absagen) and refreshes the badges.
+export function removeHandled<T extends LiveItem, G extends LiveGroup<T>, D extends LiveDeclined>(
+  data: { accepted: G[]; declined: D[] },
+  handled: ActionRef[]
+): { accepted: G[]; declined: D[] } {
+  const keys = new Set(handled.map(personKey));
+  const accepted = data.accepted
+    .map((group) => ({ ...group, items: group.items.filter((item) => !keys.has(personKey(item))) }))
+    .filter((group) => group.items.length > 0);
+  return { accepted: withLiveBlockReasons<T, G>(accepted), declined: data.declined.filter((item) => !keys.has(personKey(item))) };
 }

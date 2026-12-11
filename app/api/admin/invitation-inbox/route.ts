@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { requireAdmin } from "@/lib/auth/routeGuards";
 import { buildInbox, invitationKind, isStaffed, viennaTodayKey } from "@/lib/einsatz/invitationInbox";
+import { isLeadConflict } from "@/lib/einsatz/leadGuard";
 import { createSupabaseServiceClient } from "@/lib/supabase/service";
 
 const MAX_ITEMS = 100;
@@ -91,7 +92,8 @@ async function confirmOne(service: any, item: ActionItem) {
   const { error: participantError } = await service
     .from("assignment_participants")
     .upsert({ assignment_id: item.assignmentId, user_id: item.userId, role: kind, chosen_by_admin: true, chosen_at: now });
-  if (participantError) return "failed";
+  // Someone else became lead between the check above and this write.
+  if (participantError) return isLeadConflict(participantError) ? "staffed" : "failed";
 
   if (kind === "buddy") {
     const { data: profile } = await service.from("user_profiles").select("display_name").eq("user_id", item.userId).maybeSingle();

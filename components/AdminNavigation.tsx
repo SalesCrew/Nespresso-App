@@ -23,6 +23,7 @@ import {
   ShieldCheck
 } from "lucide-react";
 import { clearEinsatzplanCache } from "@/lib/einsatz/einsatzplanCache";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
 interface AdminNavigationProps {
   sidebarOpen: boolean;
@@ -33,6 +34,7 @@ export default function AdminNavigation({ sidebarOpen, setSidebarOpen }: AdminNa
   const router = useRouter();
   const pathname = usePathname();
   const [showAdminProfile, setShowAdminProfile] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [profilePicture, setProfilePicture] = useState("/placeholder-user.jpg");
   const [copiedItems, setCopiedItems] = useState<Record<string, boolean>>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -78,11 +80,39 @@ export default function AdminNavigation({ sidebarOpen, setSidebarOpen }: AdminNa
     };
   }, [showAdminProfile]);
 
-  const handleLogout = () => {
-    // Add logout logic here
+  // A page restored from the browser's back/forward cache skips the server, so
+  // reload it: after logout the middleware then sends it to the login page.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
     clearEinsatzplanCache();
+    let signedOut = false;
+    try {
+      const { error } = await createSupabaseBrowserClient().auth.signOut({ scope: 'local' });
+      signedOut = !error;
+    } catch {
+      signedOut = false;
+    }
+    if (!signedOut) {
+      // Supabase keeps the session when the logout call fails (e.g. offline);
+      // drop its auth cookies here so this browser is signed out anyway.
+      document.cookie.split(';').forEach((cookie) => {
+        const name = cookie.split('=')[0].trim();
+        if (name.startsWith('sb-')) document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
+      });
+    }
     setShowAdminProfile(false);
-    router.push('/auth/salescrew/login');
+    // Full navigation that replaces this entry: no admin page stays in the
+    // client router cache, and the login page loads without the old session.
+    window.location.replace('/auth/salescrew/login');
   };
 
   const handleProfilePictureSelect = () => {
@@ -199,11 +229,12 @@ export default function AdminNavigation({ sidebarOpen, setSidebarOpen }: AdminNa
               <div className="p-4 border-t border-gray-100">
                 <button
                   onClick={handleLogout}
-                  className="w-full flex items-center justify-center space-x-2 px-4 py-2 text-sm font-medium text-white rounded-lg transition-colors"
+                  disabled={loggingOut}
+                  className="w-full flex items-center justify-center space-x-2 px-4 py-2 text-sm font-medium text-white rounded-lg transition-colors disabled:opacity-70"
                   style={{background: 'linear-gradient(135deg, #FA0C0C, #CD0000)'}}
                 >
                   <LogOut className="h-4 w-4" />
-                  <span>Abmelden</span>
+                  <span>{loggingOut ? 'Abmelden…' : 'Abmelden'}</span>
                 </button>
               </div>
             </div>

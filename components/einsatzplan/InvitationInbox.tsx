@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Check, CheckCheck, Inbox, Loader2, RefreshCw, Sparkles, X } from "lucide-react";
+import { applyConfirmResults, removeHandled, slotKey, withLiveBlockReasons } from "@/lib/einsatz/invitationInbox";
 
 type InboxItem = {
   invitationId: string;
@@ -78,15 +79,22 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [pending, setPending] = useState<Set<string>>(new Set());
+  // Slots (Einsatz + lead/buddy) with a confirmation in flight: every other
+  // Zusage for that slot is locked at once, so it cannot be confirmed twice.
+  const [lockedSlots, setLockedSlots] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
-  const busyRef = useRef(false);
+  const busyRef = useRef(0);
 
   const load = useCallback(async (silent = false) => {
-    if (busyRef.current) return;
+    if (busyRef.current > 0) return;
     if (!silent) setRefreshing(true);
     try {
       const res = await fetch("/api/admin/invitation-inbox", { cache: "no-store" });
-      if (res.ok) setData(await res.json());
+      if (res.ok) {
+        const next: InboxData = await res.json();
+        // A poll that started before an action may answer after it; skip it.
+        if (busyRef.current === 0) setData({ ...next, accepted: withLiveBlockReasons(next.accepted) });
+      }
     } catch {
       // keep the last state
     } finally {
@@ -105,9 +113,11 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
 
   const act = useCallback(async (action: "confirm" | "decline" | "dismiss", items: { assignmentId: string; userId: string; name?: string; kind?: "lead" | "buddy" }[]) => {
     if (items.length === 0) return;
-    busyRef.current = true;
+    busyRef.current += 1;
     setNotice(null);
     setPending((prev) => new Set([...prev, ...items.map(itemKey)]));
+    const slots = action === "confirm" ? items.map(slotKey) : [];
+    if (slots.length > 0) setLockedSlots((prev) => new Set([...prev, ...slots]));
     try {
       const res = await fetch("/api/admin/invitation-inbox", {
         method: "POST",
@@ -118,6 +128,9 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
       const results: { assignmentId: string; userId: string; result: string }[] = body.results || [];
       const done = new Set(results.filter((row) => row.result === "ok").map(itemKey));
       const failed = results.filter((row) => row.result !== "ok");
+      const doneItems = items.filter((item) => done.has(itemKey(item)));
+      const staffedKeys = new Set(failed.filter((row) => row.result === "staffed").map(itemKey));
+      const staffedItems = items.filter((item) => staffedKeys.has(itemKey(item)));
       if (!res.ok) setNotice("Das hat nicht geklappt. Bitte nochmal versuchen.");
       else if (failed.length > 0) {
         const staffed = failed.filter((row) => row.result === "staffed").length;
@@ -133,13 +146,10 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
           kind: item.kind || "lead",
         })));
       }
-      // Remove handled rows right away, then sync with the server.
+      // Update every card right away, then sync with the server.
       setData((prev) => prev && {
         ...prev,
-        accepted: prev.accepted
-          .map((group) => ({ ...group, items: group.items.filter((item) => !done.has(itemKey(item))) }))
-          .filter((group) => group.items.length > 0),
-        declined: prev.declined.filter((item) => !done.has(itemKey(item))),
+        ...(action === "confirm" ? applyConfirmResults(prev, doneItems, staffedItems) : removeHandled(prev, doneItems)),
       });
     } catch {
       setNotice("Das hat nicht geklappt. Bitte nochmal versuchen.");
@@ -149,7 +159,14 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
         items.forEach((item) => next.delete(itemKey(item)));
         return next;
       });
-      busyRef.current = false;
+      if (slots.length > 0) {
+        setLockedSlots((prev) => {
+          const next = new Set(prev);
+          slots.forEach((slot) => next.delete(slot));
+          return next;
+        });
+      }
+      busyRef.current -= 1;
       load(true);
     }
   }, [load, onConfirmed]);
@@ -207,7 +224,8 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 max-h-[640px] overflow-y-auto custom-scrollbar pr-1">
               {data.accepted.map((group) => {
-                const confirmable = group.items.filter((item) => item.blockReason === null);
+                const isLocked = (item: InboxItem) => pending.has(itemKey(item)) || lockedSlots.has(slotKey(item));
+                const confirmable = group.items.filter((item) => item.blockReason !== "staffed" && !isLocked(item));
                 const groupBusy = group.items.some((item) => pending.has(itemKey(item)));
                 return (
                   <div key={group.userId} className="rounded-xl border border-gray-200 bg-white">
@@ -219,22 +237,22 @@ export default function InvitationInbox({ onConfirmed, onFindReplacement }: Prop
                           {group.items.length === 1 ? "1 Zusage" : `${group.items.length} Zusagen`} · {relativeTime(group.latestResponse)}
                         </p>
                       </div>
-                      {confirmable.length > 0 && (
+                      {(confirmable.length > 0 || groupBusy) && (
                         <button
                           type="button"
-                          disabled={groupBusy}
+                          disabled={groupBusy || confirmable.length === 0}
                           onClick={() => act("confirm", confirmable.map((item) => ({ ...item, name: group.name })))}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-700 disabled:opacity-60"
                         >
                           {groupBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCheck className="h-3.5 w-3.5" />}
-                          {confirmable.length === group.items.length ? "Alle bestätigen" : `${confirmable.length} bestätigen`}
+                          {groupBusy ? "Bestätige…" : confirmable.length === group.items.length ? "Alle bestätigen" : `${confirmable.length} bestätigen`}
                         </button>
                       )}
                     </div>
                     <ul className="divide-y divide-gray-50">
                       {group.items.map((item) => {
                         const slot = formatSlot(item.start, item.end);
-                        const busy = pending.has(itemKey(item));
+                        const busy = isLocked(item);
                         return (
                           <li key={item.invitationId} className={`flex items-center gap-3 px-4 py-2.5 transition-opacity ${busy ? "opacity-50" : ""}`}>
                             <div className="w-[84px] flex-shrink-0">

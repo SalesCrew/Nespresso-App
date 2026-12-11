@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/auth/routeGuards'
 import { createSupabaseServiceClient } from '@/lib/supabase/service'
+import { isLeadConflict } from '@/lib/einsatz/leadGuard'
 
 export async function POST(_req: Request, { params }: { params: { id: string } }) {
   const auth = await requireAdmin()
@@ -17,9 +18,26 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
       return NextResponse.json({ error: 'invalid role' }, { status: 400 })
     }
 
+    // Choosing a lead replaces the current one. The database refuses a second
+    // lead, so the old lead row has to go first.
+    if (role === 'lead') {
+      const { error: delErr } = await svc
+        .from('assignment_participants')
+        .delete()
+        .eq('assignment_id', params.id)
+        .eq('role', 'lead')
+        .neq('user_id', user_id)
+      if (delErr) return NextResponse.json({ error: delErr.message }, { status: 500 })
+    }
+
     // Upsert participant
     const { error: upErr } = await svc.from('assignment_participants').upsert({ assignment_id: params.id, user_id, role, chosen_by_admin: true, chosen_at: new Date().toISOString() })
-    if (upErr) return NextResponse.json({ error: upErr.message }, { status: 500 })
+    if (upErr) {
+      if (isLeadConflict(upErr)) {
+        return NextResponse.json({ error: 'Dieser Einsatz hat inzwischen schon einen Lead-Promotor.' }, { status: 409 })
+      }
+      return NextResponse.json({ error: upErr.message }, { status: 500 })
+    }
 
     // Set status to assigned
     const { error: asgErr } = await svc.from('assignments').update({ status: 'assigned' }).eq('id', params.id)

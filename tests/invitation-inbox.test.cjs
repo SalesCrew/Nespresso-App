@@ -50,13 +50,13 @@ function seed(){
  };
 }
 
-test('Zusagen are grouped per promotor; contested and staffed slots are kept out of block confirm',()=>{
+test('Zusagen are grouped per promotor; contested slots stay in the block, staffed ones are left out',()=>{
  const db=seed();
  const r=inbox.buildInbox({invitations:db.assignment_invitations,assignments:db.assignments,participants:db.assignment_participants,names:new Map(db.user_profiles.map(u=>[u.user_id,u.display_name])),marketNames:new Map([['m1','MediaMarkt Wien Mitte']]),todayKey:'2026-12-11'});
  assert.deepEqual(r.accepted.map(g=>g.name),['Ben','Anna']);
  const anna=r.accepted.find(g=>g.name==='Anna');
  assert.deepEqual(anna.items.map(i=>[i.assignmentId,i.blockReason]),[['a1',null],['a2',null],['a3','contested']]);
- assert.equal(anna.confirmable,2);
+ assert.equal(anna.confirmable,3);
  assert.equal(anna.items[0].market,'MediaMarkt Wien Mitte');
  const ben=r.accepted.find(g=>g.name==='Ben');
  assert.deepEqual(ben.items.map(i=>[i.assignmentId,i.blockReason]),[['a3','contested'],['a4','staffed']]);

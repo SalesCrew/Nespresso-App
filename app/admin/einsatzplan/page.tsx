@@ -962,11 +962,11 @@ export default function EinsatzplanPage() {
         ));
       } else {
         // Add/update lead promotor
-        await fetch(`/api/assignments/${editingEinsatz.id}/participants/choose`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user_id: promotorId, role: 'lead' })
-        });
+        const chooseError = await chooseLead(editingEinsatz.id, promotorId);
+        if (chooseError) {
+          alert(chooseError);
+          return;
+        }
         
         // Update invitation status to accepted
         await fetch(`/api/assignments/${editingEinsatz.id}/invites/accept`, {
@@ -989,15 +989,28 @@ export default function EinsatzplanPage() {
     }
   };
 
+  // Sets the lead (replacing the current one). Returns an error text when the
+  // server refused, e.g. because someone else became lead in the meantime.
+  const chooseLead = async (assignmentId: string, promotorId: string): Promise<string | null> => {
+    const res = await fetch(`/api/assignments/${assignmentId}/participants/choose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: promotorId, role: 'lead' })
+    });
+    if (res.ok) return null;
+    const body = await res.json().catch(() => ({}));
+    return String(body?.error || 'Der Promotor konnte nicht eingetragen werden.');
+  };
+
   // Function for bulk assignment - assigns promotor directly without relying on editingEinsatz state
-  const bulkAssignPromotor = async (assignmentId: string, promotorName: string, promotorId: string) => {
+  const bulkAssignPromotor = async (assignmentId: string, promotorName: string, promotorId: string): Promise<boolean> => {
     try {
       // Add/update lead promotor
-      await fetch(`/api/assignments/${assignmentId}/participants/choose`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: promotorId, role: 'lead' })
-      });
+      const chooseError = await chooseLead(assignmentId, promotorId);
+      if (chooseError) {
+        alert(chooseError);
+        return false;
+      }
       
       // Update invitation status to accepted
       await fetch(`/api/assignments/${assignmentId}/invites/accept`, {
@@ -1012,8 +1025,10 @@ export default function EinsatzplanPage() {
           ? { ...item, promotor: promotorName, promotorId: promotorId, status: 'Verplant' } 
           : item
       ));
+      return true;
     } catch (error) {
       console.error('Error in bulk assignment:', error);
+      return false;
     }
   };
 
@@ -1096,8 +1111,8 @@ export default function EinsatzplanPage() {
     if (!assignmentId) return;
     setAiBusyId(recommendation.promotorId);
     try {
-      await bulkAssignPromotor(assignmentId, recommendation.promotorName, recommendation.promotorId);
-      setAiAssignedId(recommendation.promotorId);
+      const assigned = await bulkAssignPromotor(assignmentId, recommendation.promotorName, recommendation.promotorId);
+      if (assigned) setAiAssignedId(recommendation.promotorId);
     } finally {
       setAiBusyId(null);
     }

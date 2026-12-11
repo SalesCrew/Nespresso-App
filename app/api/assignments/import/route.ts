@@ -676,6 +676,16 @@ async function setLeadParticipant(
   assignmentId: string,
   userId: string
 ) {
+  // Old lead first: the database refuses a second lead per Einsatz.
+  const { error: deleteErr } = await svc
+    .from('assignment_participants')
+    .delete()
+    .eq('assignment_id', assignmentId)
+    .eq('role', 'lead')
+    .neq('user_id', userId)
+
+  if (deleteErr) throw new Error(deleteErr.message)
+
   const { error: upsertErr } = await svc
     .from('assignment_participants')
     .upsert({
@@ -687,15 +697,6 @@ async function setLeadParticipant(
     })
 
   if (upsertErr) throw new Error(upsertErr.message)
-
-  const { error: deleteErr } = await svc
-    .from('assignment_participants')
-    .delete()
-    .eq('assignment_id', assignmentId)
-    .eq('role', 'lead')
-    .neq('user_id', userId)
-
-  if (deleteErr) throw new Error(deleteErr.message)
 }
 
 async function insertParsedAssignmentRows(
