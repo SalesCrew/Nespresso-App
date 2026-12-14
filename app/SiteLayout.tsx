@@ -21,6 +21,7 @@ import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover
 import { Input } from "@/components/ui/input";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { CHAT_PATH, isFullScreenView, readFullScreenFlags } from "@/lib/navigation/promotorBar";
 
 interface SiteLayoutProps {
   children: React.ReactNode;
@@ -33,7 +34,6 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
   const [indicatorStyle, setIndicatorStyle] = useState({});
   const footerButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [isFooterVisible, setIsFooterVisible] = useState(true);
-  const [isInChat, setIsInChat] = useState(false);
   const lastScrollY = useRef(0);
   const [unreadCount, setUnreadCount] = useState(0);
 
@@ -47,8 +47,9 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Training session detection
-  const [isInTrainingSession, setIsInTrainingSession] = useState(false);
+  // Open chat / running training: full screen, but only on their own page.
+  const [fullScreenFlags, setFullScreenFlags] = useState({ chat: false, training: false });
+  const isFullScreen = isFullScreenView(pathname, fullScreenFlags);
   const [displayName, setDisplayName] = useState<string>("");
   const [profilePictureUrl, setProfilePictureUrl] = useState<string>("/placeholder.svg?height=40&width=40");
   const [openPwPopover, setOpenPwPopover] = useState(false);
@@ -59,32 +60,20 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
   const [pwSaving, setPwSaving] = useState(false);
   const [showPw, setShowPw] = useState({ next: false, confirm: false });
 
-  // Determine activeTab based on pathname and handle footer visibility for chat
+  // Determine activeTab based on pathname; every page starts with the bar visible.
   useEffect(() => {
-    if (pathname === "/promotors/dashboard") {
-      setActiveTab("home");
-      setIsFooterVisible(true); // Ensure footer is visible on other pages
-      setIsInChat(false);
-    } else if (pathname === "/promotors/einsatz") {
+    if (pathname === "/promotors/einsatz") {
       setActiveTab("einsatz");
-      setIsFooterVisible(true); // Ensure footer is visible on other pages
-      setIsInChat(false);
-    } else if (pathname === "/promotors/chat") {
+    } else if (pathname === CHAT_PATH) {
       setActiveTab("chats");
     } else if (pathname === "/kpis" || pathname === "/promotors/statistiken") {
       setActiveTab("kpis");
-      setIsFooterVisible(true); // Ensure footer is visible on other pages
-      setIsInChat(false);
     } else if (pathname === "/promotors/profil") {
       setActiveTab("profil");
-      setIsFooterVisible(true); // Ensure footer is visible on other pages
-      setIsInChat(false);
     } else {
-      // Fallback, or determine based on a default route
       setActiveTab("home");
-      setIsFooterVisible(true); // Ensure footer is visible on other pages
-      setIsInChat(false);
     }
+    setIsFooterVisible(true);
   }, [pathname]);
 
   // Load signed-in user's display name and profile picture for header (promotor) using browser Supabase session
@@ -142,9 +131,9 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
   // Scroll handler for footer visibility
   useEffect(() => {
     const handleScroll = () => {
-      // Don't handle scroll visibility if we're in a chat
-      if (isInChat) {
-        return; // Skip scroll handling when in a chat
+      // An open chat or training has no bar to show or hide
+      if (isFullScreen) {
+        return;
       }
 
       const currentScrollY = window.scrollY;
@@ -166,7 +155,7 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
     return () => {
       window.removeEventListener("scroll", handleScroll);
     };
-  }, [isInChat]);
+  }, [isFullScreen]);
 
   // Realtime unread updates via custom event bridge
   useEffect(() => {
@@ -221,13 +210,7 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
   // Check for active training session and chat session
   useEffect(() => {
     const checkSession = () => {
-      const showVideoPlayer = localStorage.getItem('showVideoPlayer') === 'true'
-      const showPDFReader = localStorage.getItem('showPDFReader') === 'true'
-      const showQuiz = localStorage.getItem('showQuiz') === 'true'
-      setIsInTrainingSession(showVideoPlayer || showPDFReader || showQuiz)
-
-      const isInChatMode = localStorage.getItem('isInChatMode') === 'true'
-      setIsInChat(isInChatMode)
+      setFullScreenFlags(readFullScreenFlags((key) => localStorage.getItem(key)))
 
       // Read unread count bridge from promotor chat integration
       const unreadRaw = localStorage.getItem('promotorUnreadCount');
@@ -235,7 +218,7 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
       setUnreadCount(nextUnread);
     }
 
-    // Check on mount
+    // Check on mount and on every page change
     checkSession()
 
     // Listen for localStorage changes from other tabs AND custom dispatched events
@@ -244,7 +227,7 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
     return () => {
       window.removeEventListener('storage', checkSession)
     }
-  }, [])
+  }, [pathname])
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -419,7 +402,7 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
       </main>
 
       {/* KI Assistant Floating Button */}
-      {!isInTrainingSession && !isInChat && (
+      {!isFullScreen && (
         <button
           className="fixed bottom-20 right-4 w-14 h-14 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-lg flex items-center justify-center z-40 hover:shadow-xl transition-shadow"
           onClick={() => {
@@ -527,7 +510,7 @@ export default function SiteLayout({ children }: SiteLayoutProps) {
       )}
 
       {/* Shared Persistent Footer Menu */}
-      {!isInTrainingSession && !isInChat && (
+      {!isFullScreen && (
         <div className={`fixed bottom-4 left-1/2 -translate-x-1/2 w-auto px-3 py-2 bg-white/80 dark:bg-gray-900/80 backdrop-blur-md rounded-full z-30 shadow-[0_35px_65px_-15px_rgba(0,0,0,0.25)] overflow-hidden transition-transform duration-300 ease-in-out ${
           isFooterVisible ? 'translate-y-0' : 'translate-y-[calc(100%+1rem)]' // 100% + bottom-4 (1rem)
         }`}

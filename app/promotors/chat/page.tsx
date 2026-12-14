@@ -81,6 +81,12 @@ export default function PromotorChatPage() {
     setSelectedMessages(new Set());
   }, [selectedChat]);
 
+  // Leaving the page with a chat still open (back button) must bring the bar back
+  useEffect(() => () => {
+    localStorage.setItem('isInChatMode', 'false');
+    window.dispatchEvent(new Event("storage"));
+  }, []);
+
   // Add CSS animations for select mode checkboxes
   useEffect(() => {
     const style = document.createElement('style');

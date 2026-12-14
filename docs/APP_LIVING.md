@@ -1,6 +1,6 @@
 # SalesCrew / Nespresso app — living engineering reference
 
-Last updated: 11 December 2026. Latest change: one lead promotor per Einsatz enforced in the database, Rückmeldungen update every card instantly and "Alle bestätigen" includes contested slots, admin "Abmelden" really signs out, and "Zurück" in the promotor reason window. Earlier the same day: Perfect Match rebuilt, "Rückmeldungen" quick-confirm list, fast model `gpt-5.6-luna`, and the admin Einsatzplan loading from one database snapshot. Before that (7 Dec): Einsatz-Anfragen "Alle annehmen" and required decline reasons.
+Last updated: 14 December 2026. Latest change: the promotor bottom bar can no longer disappear because of a leftover chat or training flag. Before that (11 Dec): one lead promotor per Einsatz enforced in the database, Rückmeldungen update every card instantly and "Alle bestätigen" includes contested slots, admin "Abmelden" really signs out, and "Zurück" in the promotor reason window. Earlier the same day: Perfect Match rebuilt, "Rückmeldungen" quick-confirm list, fast model `gpt-5.6-luna`, and the admin Einsatzplan loading from one database snapshot. Before that (7 Dec): Einsatz-Anfragen "Alle annehmen" and required decline reasons.
 
 ## Read this first
 
@@ -60,6 +60,15 @@ The Next frontend/API deploys to Vercel. `server.js` runs the separate Socket.IO
 ### Storage and sensitive access
 
 Contracts, identity/employment documents, profile pictures, assignment photos, market photos, chat attachments/group pictures and message responses use separate bucket/workflow paths. Signed upload/confirm and signed download/proxy routes are distinct. Release storage helpers authorize access and translate legacy paths. Existing DSGVO migrations move sensitive content behind ownership/member/admin restrictions and include audit/privacy structures. Preserve those restrictions when adding UI or APIs.
+
+## Promotor bottom bar missing on some phones — 14 December 2026
+
+Reported by promotors: on the profile page the bar with the Koffer never came back, however far they scrolled up.
+
+- **Cause**: `app/SiteLayout.tsx` removes the bar and the Eddie button while a chat is open or a training runs. Both are remembered in localStorage (`isInChatMode`, `showVideoPlayer`, `showPDFReader`, `showQuiz`). Leaving an open chat with the phone's back button, or closing the app there, left `isInChatMode = 'true'`, so from the next start every page rendered without navigation. The scroll logic was fine. Opening the chat page reset the flag, but without the bar there is no way to get there. The same bug was fixed in `470ac75` (24 Nov 2025) and reverted by accident in `c621165` (17 Dec 2025, "Dynamic CORS error message").
+- **Fix**: `lib/navigation/promotorBar.ts` decides per page. The chat flag only counts on `/promotors/chat`, the training flags only on `/promotors/schulungen-videos`. Phones that are already stuck recover on the next load; nothing has to be cleared. The chat page also resets its flag when it is left, and every page change starts with the bar visible.
+- **Rule**: do not read these flags anywhere else. `tests/promotor-bar.test.cjs` fails if the shell reads them directly again.
+- Checked in the isolated copy (reproduced on the released code first) and with real touches in Safari on an iOS 27.2 simulator.
 
 ## One lead per Einsatz, instant Rückmeldungen, logout and "Zurück" — 11 December 2026 (second release)
 
