@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/auth/routeGuards';
+import { recordDataAccess } from '@/lib/audit/dataAccess';
+import { openPromotorAccount } from '@/lib/promotors/openAccount';
 import { createSupabaseServiceClient } from '@/lib/supabase/service';
 import { z } from 'zod';
 
@@ -17,7 +19,11 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const parsed = payloadSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    const invalid = parsed.error.flatten().fieldErrors;
+    const error = invalid.password ? 'Das Passwort muss 6 bis 128 Zeichen lang sein.'
+      : invalid.display_name ? 'Bitte gib einen Namen ein.'
+      : 'Ungültige Angaben für die Kontoerstellung.';
+    return NextResponse.json({ error }, { status: 400 });
   }
 
   const email = (parsed.data.email || '').trim();
@@ -28,24 +34,9 @@ export async function POST(req: NextRequest) {
   const svc = createSupabaseServiceClient();
   const password = parsed.data.password ?? crypto.randomUUID().slice(0, 12);
 
-  const { data: authUser, error: signUpError } = await svc.auth.admin.createUser({
-    email,
-    password,
-    email_confirm: true,
-    user_metadata: { display_name: parsed.data.display_name },
-  });
-  if (signUpError || !authUser?.user) {
-    return NextResponse.json({ error: signUpError?.message ?? 'failed to create user' }, { status: 500 });
-  }
-
-  const { error: profileError } = await svc.from('user_profiles').insert({
-    user_id: authUser.user.id,
-    role: 'promotor',
-    display_name: parsed.data.display_name,
-  });
-  if (profileError) {
-    return NextResponse.json({ error: profileError.message }, { status: 500 });
-  }
+  const account = await openPromotorAccount(svc, { email, password, displayName: parsed.data.display_name });
+  if (!account.ok) return NextResponse.json({ error: account.error }, { status: account.status });
+  const { userId, reactivated } = account;
 
   if (parsed.data.applicationId) {
     // Mark application approved and copy core fields into promotor_profiles as canonical source
@@ -57,21 +48,26 @@ export async function POST(req: NextRequest) {
       .eq('id', applicationId)
       .maybeSingle();
 
+    // A returning promotor keeps what the new application leaves empty
+    const { data: previous } = reactivated
+      ? await svc.from('promotor_profiles').select('*').eq('user_id', userId).maybeSingle()
+      : { data: null };
+
     // Upsert profile with mapped fields (field-level fallbacks; arrays preserved)
     await svc.from('promotor_profiles').upsert({
-      user_id: authUser.user.id,
+      user_id: userId,
       application_id: applicationId,
-      phone: appRow?.phone ?? null,
-      address: appRow?.address ?? null,
-      postal_code: appRow?.postalCode ?? null,
-      city: appRow?.city ?? null,
-      region: appRow?.preferredRegion ?? null,
-      working_days: Array.isArray(appRow?.workingDays) ? appRow?.workingDays : null,
-      height: appRow?.height ?? null,
-      clothing_size: appRow?.clothingSize ?? null,
-      birth_date: appRow?.birthDate ?? null,
-      social_security_number: appRow?.socialSecurityNumber ?? null,
-      citizenship: appRow?.citizenship ?? null,
+      phone: appRow?.phone || previous?.phone || null,
+      address: appRow?.address || previous?.address || null,
+      postal_code: appRow?.postalCode || previous?.postal_code || null,
+      city: appRow?.city || previous?.city || null,
+      region: appRow?.preferredRegion || previous?.region || null,
+      working_days: Array.isArray(appRow?.workingDays) ? appRow?.workingDays : previous?.working_days ?? null,
+      height: appRow?.height || previous?.height || null,
+      clothing_size: appRow?.clothingSize || previous?.clothing_size || null,
+      birth_date: appRow?.birthDate || previous?.birth_date || null,
+      social_security_number: appRow?.socialSecurityNumber || previous?.social_security_number || null,
+      citizenship: appRow?.citizenship || previous?.citizenship || null,
     });
 
     // Seed onboarding steps for the new promotor (idempotent)
@@ -84,17 +80,28 @@ export async function POST(req: NextRequest) {
     const { data: existingSteps } = await svc
       .from('onboarding_steps')
       .select('step_key')
-      .eq('user_id', authUser.user.id);
+      .eq('user_id', userId);
     const existingKeys = new Set((existingSteps || []).map((r: any) => r.step_key));
     const toInsert = defaultSteps
       .filter(s => !existingKeys.has(s.step_key))
-      .map(s => ({ user_id: authUser.user.id, step_key: s.step_key, label: s.label, status: 'pending' as const }));
+      .map(s => ({ user_id: userId, step_key: s.step_key, label: s.label, status: 'pending' as const }));
     if (toInsert.length) {
       await svc.from('onboarding_steps').insert(toInsert as any);
     }
   }
 
-  return NextResponse.json({ ok: true, user_id: authUser.user.id, password });
+  if (reactivated) {
+    await recordDataAccess({
+      actorUserId: auth.user.id,
+      action: 'promotor_reactivated',
+      resourceType: 'promotor_profile',
+      resourceId: userId,
+      subjectUserId: userId,
+      metadata: { existing_records_preserved: true, from_application: Boolean(parsed.data.applicationId) },
+    });
+  }
+
+  return NextResponse.json({ ok: true, user_id: userId, password, reactivated });
 }
 
 

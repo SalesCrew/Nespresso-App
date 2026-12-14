@@ -337,6 +337,7 @@ type AnmeldestatusStoredEntry = {
   const [approveForm, setApproveForm] = useState<{email: string; display_name: string; password: string; applicationId: string | null}>({ email: '', display_name: '', password: '', applicationId: null });
   const [approveError, setApproveError] = useState<string | null>(null);
   const [approveResultPw, setApproveResultPw] = useState<string | null>(null);
+  const [approveReactivated, setApproveReactivated] = useState(false);
   const [showEmailTemplate, setShowEmailTemplate] = useState(false);
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [promotorStammdaten, setPromotorStammdaten] = useState<Record<string, any>>({});
@@ -579,7 +580,8 @@ Dein Nespresso Team`;
       if (!res.ok) throw new Error(data?.error || 'Fehler bei Annehmen');
       setApproveResultPw(data?.password ?? null);
       setApproveError(null);
-      setToastMsg(`Promotor angelegt`);
+      setApproveReactivated(data?.reactivated === true);
+      setToastMsg(data?.reactivated ? 'Promotor wieder aktiviert' : 'Promotor angelegt');
       setShowEmailTemplate(true);
       // Create a promotor card locally from the matching Stammdaten submission
       const applicationId = approveForm.applicationId ?? entry.id;
@@ -2675,6 +2677,7 @@ Dein Nespresso Team`;
           setCopiedEmail(false);
           setApproveError(null);
           setApproveResultPw(null);
+          setApproveReactivated(false);
         }
       }}>
         <DialogContent>
@@ -2711,6 +2714,11 @@ Dein Nespresso Team`;
             <div className="relative min-h-[400px] bg-white rounded-lg cursor-pointer" onClick={copyEmailToClipboard}>
               <div className="p-8 text-center">
                 <h2 className="text-xl font-semibold text-gray-900 mb-6">E-Mail Template</h2>
+                {approveReactivated && (
+                  <p className="mb-4 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-left text-sm text-green-800">
+                    {approveForm.display_name} war schon einmal im Team. Das frühere Konto ist wieder aktiv, mit dem neuen Passwort und allen bisherigen Einsätzen und Daten.
+                  </p>
+                )}
                 <div className="bg-gray-50 p-6 rounded-lg text-left space-y-4 text-sm text-gray-700 leading-relaxed">
                   <p>Hallo {approveForm.display_name},</p>
                   <p>Willkommen in der Zukunft der Nespresso Promotions!</p>

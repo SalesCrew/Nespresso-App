@@ -1,6 +1,6 @@
 # SalesCrew / Nespresso app — living engineering reference
 
-Last updated: 14 December 2026. Latest change: the promotor bottom bar can no longer disappear because of a leftover chat or training flag. Before that (11 Dec): one lead promotor per Einsatz enforced in the database, Rückmeldungen update every card instantly and "Alle bestätigen" includes contested slots, admin "Abmelden" really signs out, and "Zurück" in the promotor reason window. Earlier the same day: Perfect Match rebuilt, "Rückmeldungen" quick-confirm list, fast model `gpt-5.6-luna`, and the admin Einsatzplan loading from one database snapshot. Before that (7 Dec): Einsatz-Anfragen "Alle annehmen" and required decline reasons.
+Last updated: 14 December 2026. Latest change: accepting an application from a deleted promotor brings the old account back. Earlier the same day: the promotor bottom bar can no longer disappear because of a leftover chat or training flag. Before that (11 Dec): one lead promotor per Einsatz enforced in the database, Rückmeldungen update every card instantly and "Alle bestätigen" includes contested slots, admin "Abmelden" really signs out, and "Zurück" in the promotor reason window. Earlier the same day: Perfect Match rebuilt, "Rückmeldungen" quick-confirm list, fast model `gpt-5.6-luna`, and the admin Einsatzplan loading from one database snapshot. Before that (7 Dec): Einsatz-Anfragen "Alle annehmen" and required decline reasons.
 
 ## Read this first
 
@@ -60,6 +60,17 @@ The Next frontend/API deploys to Vercel. `server.js` runs the separate Socket.IO
 ### Storage and sensitive access
 
 Contracts, identity/employment documents, profile pictures, assignment photos, market photos, chat attachments/group pictures and message responses use separate bucket/workflow paths. Signed upload/confirm and signed download/proxy routes are distinct. Release storage helpers authorize access and translate legacy paths. Existing DSGVO migrations move sensitive content behind ownership/member/admin restrictions and include audit/privacy structures. Preserve those restrictions when adding UI or APIs.
+
+## Accepting a deleted promotor again — 14 December 2026 (second release)
+
+Reported by the team: "Promotor anlegen" answered "A user with this email address has already been registered" for an applicant who was not in the promotor list.
+
+- **Cause**: deleting a promotor is a soft delete (`user_profiles.deleted = true` plus a login ban), so the auth account and its e-mail stay. Accepting a new application always tried to create a second account.
+- **Now**: `lib/promotors/openAccount.ts` (used by `POST /api/auth/create-promotor`) creates the account, or, if the e-mail belongs to a deleted promotor, reactivates it: same user id, ban lifted, new password and name. Earlier visits, KPIs, documents and bank details stay attached. `promotor_profiles` takes the new application and keeps old values where the application is empty. Audit action: `promotor_reactivated`. The success screen says that the person was in the team before.
+- **Never touched**: active promotors, admin accounts and auth accounts without a profile; each gets its own German message (409) and the application stays open. 14 such accounts without a profile existed on 14 December 2026, all from 2025.
+- **Order**: the deleted profile is claimed first (`deleted = true` filter), then the login is opened; if that fails the profile goes back to deleted. Two clicks at once reactivate only once.
+- If a new account's profile cannot be stored, the login created a moment earlier is removed again, so it cannot block the e-mail.
+- Tests: `tests/promotor-reactivation.test.cjs`. No migration needed.
 
 ## Promotor bottom bar missing on some phones — 14 December 2026
 
