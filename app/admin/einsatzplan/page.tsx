@@ -2,7 +2,7 @@
 // noop: non-reactive comment (no functional effect)
 // no-op comment to mark minor update; functional behavior unchanged
 
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, startTransition } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -54,7 +54,9 @@ import PhotoArchiveDialog from "@/components/assignment/PhotoArchiveDialog";
 import AssignmentLocationMap from "@/components/assignment/AssignmentLocationMap";
 import PerfectMatchResults, { type PerfectMatchRecommendation, type PerfectMatchResult } from "@/components/einsatzplan/PerfectMatchResults";
 import InvitationInbox, { type InboxConfirmed } from "@/components/einsatzplan/InvitationInbox";
+import ListMoreSentinel from "@/components/einsatzplan/ListMoreSentinel";
 import { readEinsatzplanCache, writeEinsatzplanCache } from "@/lib/einsatz/einsatzplanCache";
+import { loadEinsatzplanSnapshot } from "@/lib/einsatz/einsatzplanRanges";
 import type { InviteSummary } from "@/lib/einsatz/einsatzplanSnapshot";
 import { normalizeForMatch } from "@/lib/matchers/marketMatcher";
 
@@ -112,6 +114,8 @@ type InternUnresolvedPromotor = {
 
 const INTERN_PREVIEW_ROW_HEIGHT = 28;
 const INTERN_PREVIEW_OVERSCAN = 20;
+// List view: rows rendered per step (see ListMoreSentinel).
+const LIST_PAGE_SIZE = 150;
 
 export default function EinsatzplanPage() {
   const [showPhotoArchive, setShowPhotoArchive] = useState(false);
@@ -279,9 +283,15 @@ export default function EinsatzplanPage() {
     // Close the history modal first
     setShowHistoryDetail(false);
     setSelectedHistoryItem(null);
-    // Wait for modal to close and layout to settle
-    setTimeout(() => {
+    // The row may be further down than the part of the list rendered so far.
+    ensureListRowVisible(assignmentId);
+    // Wait for modal to close and layout to settle (and the row to render)
+    const findRow = (attempt: number) => {
       const el = document.querySelector(`[data-einsatz-id="${assignmentId}"]`) as HTMLElement | null;
+      if (!el && attempt < 20) {
+        setTimeout(() => findRow(attempt + 1), 100);
+        return;
+      }
       if (el) {
         // Smoothly center the assignment in view
         el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
@@ -291,7 +301,8 @@ export default function EinsatzplanPage() {
           setTimeout(() => setFlashAssignmentId(null), 1200);
         });
       }
-    }, 150);
+    };
+    setTimeout(() => findRow(0), 150);
   };
   
   // Market picker for Create Assignment modal
@@ -2644,6 +2655,30 @@ export default function EinsatzplanPage() {
   });
   }, [einsatzplanData, regionFilter, plzFilter, promotorFilter, statusFilter, marketFilter, hideVerplant, unassignedOnly, dateFilter, selectedWeeks, selectedDates, dateRange]);
 
+  // The list view renders the filtered Einsätze in parts of LIST_PAGE_SIZE
+  // (the next part follows while scrolling, see ListMoreSentinel): a full year
+  // is several thousand rows, and rendering all of them made every filter click
+  // take seconds. Changing a filter starts again with the first part; data
+  // updates (e.g. assigning a promotor) keep what is already shown.
+  const listFilterKey = `list-${regionFilter}-${selectedWeeks.join('-')}-${dateRange.start}-${dateRange.end}-${dateFilter}-${plzFilter}-${promotorFilter}-${statusFilter}-${marketFilter}-${hideVerplant}-${unassignedOnly}`;
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const [listLimit, setListLimit] = useState<{ key: string; count: number }>({ key: '', count: LIST_PAGE_SIZE });
+  const visibleListCount = listLimit.key === listFilterKey ? listLimit.count : LIST_PAGE_SIZE;
+  const showMoreListRows = useCallback((shown: number) => {
+    // A transition: React prepares the next rows without blocking scrolling.
+    startTransition(() => {
+      setListLimit(prev => {
+        const current = prev.key === listFilterKey ? prev.count : LIST_PAGE_SIZE;
+        const next = Math.max(current, shown + LIST_PAGE_SIZE);
+        return next === current && prev.key === listFilterKey ? prev : { key: listFilterKey, count: next };
+      });
+    });
+  }, [listFilterKey]);
+  const ensureListRowVisible = (assignmentId: string) => {
+    const index = filteredEinsatzplan.findIndex(item => item.id === assignmentId);
+    if (index >= visibleListCount) setListLimit({ key: listFilterKey, count: index + LIST_PAGE_SIZE });
+  };
+
   // Invite counts/names come with the Einsatzplan snapshot (one request for all
   // Einsätze instead of one per filter change). Refreshed after sending
   // Anfragen and every minute while the tab is visible.
@@ -2785,22 +2820,17 @@ export default function EinsatzplanPage() {
     einsatzplanLoadedRef.current = true;
   };
 
-  // One request for the whole list (server builds it in a single database call),
-  // today's tracking status in parallel. A refresh keeps the current list on
-  // screen instead of showing the skeleton again.
+  // The whole list in parallel date ranges (each a single database call, see
+  // lib/einsatz/einsatzplanRanges), today's tracking status alongside. A
+  // refresh keeps the current list on screen instead of showing the skeleton.
   const loadAssignments = async (_skipFilters = false) => {
     if (!einsatzplanLoadedRef.current) setAssignmentsLoading(true);
     try {
-      const [res, todayRes] = await Promise.all([
-        fetch('/api/admin/einsatzplan', { cache: 'no-store' }),
+      const [j, todayRes] = await Promise.all([
+        loadEinsatzplanSnapshot(),
         fetch('/api/assignments/today', { cache: 'no-store' }).catch(() => null),
       ]);
-      if (!res.ok) {
-        const t = await res.text();
-        throw new Error(`Laden fehlgeschlagen: ${res.status} ${t}`);
-      }
-      const j = await res.json();
-      const rows: any[] = Array.isArray(j.assignments) ? j.assignments : [];
+      const rows: any[] = j.assignments;
       const finishedToday = new Set<string>();
       try {
         if (todayRes?.ok) {
@@ -3576,7 +3606,8 @@ Import EP
                     </div>
                   </div>
                   
-                  <div 
+                  <div
+                    ref={listScrollRef}
                     className="flex-1 overflow-y-auto"
                     style={{
                       scrollbarWidth: 'none',
@@ -3766,8 +3797,9 @@ Import EP
                       </div>
                     ) : (
                       /* List View */
-                      <div key={`list-${regionFilter}-${selectedWeeks.join('-')}-${dateRange.start}-${dateRange.end}-${dateFilter}-${plzFilter}-${promotorFilter}-${statusFilter}-${marketFilter}-${hideVerplant}-${unassignedOnly}`} className="space-y-2 px-4 -mx-4">
+                      <div key={listFilterKey} className="space-y-2 px-4 -mx-4">
                         {filteredEinsatzplan
+                          .slice(0, visibleListCount)
                           .map((einsatz) => {
                         const hasPromotor = ['Verplant', 'bestätigt', 'Krankenstand'].includes(einsatz.status);
                         const isUnplanned = !hasPromotor;
@@ -4134,6 +4166,12 @@ Import EP
                         );
                           })
                         }
+                        <ListMoreSentinel
+                          shown={Math.min(visibleListCount, filteredEinsatzplan.length)}
+                          total={filteredEinsatzplan.length}
+                          onMore={showMoreListRows}
+                          rootRef={listScrollRef}
+                        />
                       </div>
                     )}
                   </div>
