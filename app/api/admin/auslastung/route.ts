@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { createSupabaseServiceClient } from '@/lib/supabase/service';
+import { weekRangeFromLabel } from '@/lib/einsatz/calendarWeeks';
 
 export async function GET(req: NextRequest) {
   const server = createSupabaseServerClient();
@@ -9,7 +10,7 @@ export async function GET(req: NextRequest) {
 
   const svc = createSupabaseServiceClient();
   const url = new URL(req.url);
-  const kwParam = url.searchParams.get('kw'); // e.g., "KW 41 (13.10-19.10)"
+  const kwParam = url.searchParams.get('kw'); // e.g., "KW 1/2027 (04.01.-10.01.)"
 
   try {
     // Parse KW to get date range
@@ -17,12 +18,10 @@ export async function GET(req: NextRequest) {
     let weekEnd: string | null = null;
     
     if (kwParam) {
-      const match = kwParam.match(/\((\d{2})\.(\d{2})-(\d{2})\.(\d{2})\)/);
-      if (match) {
-        const [, startDay, startMonth, endDay, endMonth] = match;
-        const currentYear = new Date().getFullYear();
-        weekStart = `${currentYear}-${startMonth.padStart(2, '0')}-${startDay.padStart(2, '0')}`;
-        weekEnd = `${currentYear}-${endMonth.padStart(2, '0')}-${endDay.padStart(2, '0')}`;
+      const range = weekRangeFromLabel(kwParam);
+      if (range) {
+        weekStart = range.start;
+        weekEnd = range.end;
       }
     }
 

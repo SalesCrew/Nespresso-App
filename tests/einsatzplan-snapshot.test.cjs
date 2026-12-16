@@ -11,6 +11,8 @@ test('invite counts and names match the old per-filter endpoints',()=>{
  assert.deepEqual(counts.e1,{invited:4,accepted:1,rejected:2});
  assert.deepEqual(counts.e2,{invited:1,accepted:0,rejected:0});
  assert.deepEqual(details.e1.accepted,['Ben']);
+ assert.deepEqual(details.e1.pending,['Anna'],'only unanswered invitations are pending');
+ assert.deepEqual(details.e2.pending,[]);
  assert.deepEqual(details.e1.rejectedDetails,[{name:'Cara',reason:'Urlaub'},{name:'Unbekannt',reason:null}]);
  assert.equal(counts.e3,undefined);
 });

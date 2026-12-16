@@ -7,6 +7,7 @@ import { useRouter, usePathname } from "next/navigation";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import * as XLSX from 'xlsx';
+import { planningWeeks, weekRangeFromLabel, weekShortLabel } from "@/lib/einsatz/calendarWeeks";
 import { 
   Home, 
   Briefcase, 
@@ -247,7 +248,8 @@ export default function EinsatzplanPage() {
   const [auslastungData, setAuslastungData] = useState<any[]>([]);
   const [auslastungLoading, setAuslastungLoading] = useState(false);
   // New: filter to show only assignments matched to a market
-  const [matchedOnly, setMatchedOnly] = useState<boolean>(false);
+  // "Nicht zugeordnet": only Einsätze nobody is planned for yet (no lead promotor).
+  const [unassignedOnly, setUnassignedOnly] = useState<boolean>(false);
   // Flash/highlight a specific assignment in the list (e.g., when jumping from history)
   const [flashAssignmentId, setFlashAssignmentId] = useState<string | null>(null);
 
@@ -939,7 +941,7 @@ export default function EinsatzplanPage() {
   // Invite counts per assignment id (for compact list view badges)
   const [inviteCounts, setInviteCounts] = useState<Record<string, { invited: number; accepted: number; rejected: number }>>({});
   // Invite details per assignment id (for hover popups)
-  const [inviteDetails, setInviteDetails] = useState<Record<string, { invited: string[]; accepted: string[]; rejected: string[]; rejectedDetails?: { name: string; reason: string | null }[] }>>({});
+  const [inviteDetails, setInviteDetails] = useState<Record<string, { invited: string[]; pending?: string[]; accepted: string[]; rejected: string[]; rejectedDetails?: { name: string; reason: string | null }[] }>>({});
   // Hover state for invite popups
   const [hoveredInvite, setHoveredInvite] = useState<{ assignmentId: string; type: 'invited' | 'accepted' | 'rejected' } | null>(null);
   // Function to assign promotion to a promotor
@@ -1314,57 +1316,15 @@ export default function EinsatzplanPage() {
     }
   }, [auslastungKW, showAuslastungModal]);
 
-  // Get current week number (uses getWeekNumber for accuracy)
-  const getCurrentWeek = () => {
-    return getWeekNumber(new Date());
-  };
-
-  // Get week number for any date
-  const getWeekNumber = (date: Date) => {
-    const year = date.getFullYear();
-    const startDate = new Date(year, 0, 1);
-    
-    // Find first Monday of the year (same logic as generateCalendarWeeks)
-    const firstMonday = new Date(startDate);
-    const dayOfWeek = startDate.getDay();
-    const daysToAdd = dayOfWeek === 0 ? 1 : 8 - dayOfWeek;
-    firstMonday.setDate(startDate.getDate() + daysToAdd);
-    
-    // Calculate weeks from first Monday
-    if (date < firstMonday) {
-      // Dates before first Monday are in week 0 or previous year
-      return 0;
-    }
-    const daysSinceFirstMonday = Math.floor((date.getTime() - firstMonday.getTime()) / (24 * 60 * 60 * 1000));
-    return Math.floor(daysSinceFirstMonday / 7) + 1;
-  };
-
-  // Generate all calendar weeks for current year
-  const generateCalendarWeeks = () => {
-    const weeks = [];
-    const currentYear = new Date().getFullYear();
-    const startDate = new Date(currentYear, 0, 1);
-    
-    // Find first Monday of the year
-    const firstMonday = new Date(startDate);
-    const dayOfWeek = startDate.getDay();
-    const daysToAdd = dayOfWeek === 0 ? 1 : 8 - dayOfWeek;
-    firstMonday.setDate(startDate.getDate() + daysToAdd);
-    
-    for (let week = 1; week <= 52; week++) {
-      const weekStart = new Date(firstMonday);
-      weekStart.setDate(firstMonday.getDate() + (week - 1) * 7);
-      const weekEnd = new Date(weekStart);
-      weekEnd.setDate(weekStart.getDate() + 6);
-      
-      const formatDate = (date: Date) => {
-        return `${date.getDate().toString().padStart(2, '0')}.${(date.getMonth() + 1).toString().padStart(2, '0')}`;
-      };
-      
-      weeks.push(`KW ${week} (${formatDate(weekStart)}-${formatDate(weekEnd)})`);
-    }
-    return weeks;
-  };
+  // Calendar weeks for the KW filter and the Auslastung: ISO weeks from the
+  // current week on, up to the end of next year or the last planned Einsatz
+  // (lib/einsatz/calendarWeeks). Labels carry the year, e.g. "KW 1/2027 (04.01.-10.01.)".
+  const lastPlannedDay = useMemo(
+    () => einsatzplanData.reduce((max: string, item: any) => (item?.date && item.date > max ? item.date : max), ''),
+    [einsatzplanData]
+  );
+  const calendarWeeks = useMemo(() => planningWeeks(new Date(), lastPlannedDay), [lastPlannedDay]);
+  const generateCalendarWeeks = () => calendarWeeks.map(week => week.label);
 
   // Generate calendar days for current month
   const generateCalendarDays = () => {
@@ -1412,9 +1372,7 @@ export default function EinsatzplanPage() {
    const getFilterDisplayText = () => {
      if (selectedWeeks.length > 0) {
        if (selectedWeeks.length === 1) {
-         // Extract KW number from "KW 47 (18.11-24.11)" format
-         const kwNumber = selectedWeeks[0].match(/KW (\d+)/)?.[1];
-         return `KW ${kwNumber}`;
+         return weekShortLabel(selectedWeeks[0]);
        } else {
          // Multiple weeks - show count
          return `${selectedWeeks.length} KWs`;
@@ -1442,11 +1400,8 @@ export default function EinsatzplanPage() {
   // Auto-scroll to current week when dropdown opens
   useEffect(() => {
     if (showDateDropdown && dateViewMode === 'weeks' && weeksContainerRef.current) {
-      const currentWeek = getCurrentWeek();
-      const weekElement = weeksContainerRef.current.children[currentWeek - 1] as HTMLElement;
-      if (weekElement) {
-        weekElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
+      // The list starts with the current week.
+      weeksContainerRef.current.scrollTop = 0;
     }
   }, [showDateDropdown, dateViewMode]);
   // Close dropdown when clicking outside
@@ -2645,6 +2600,9 @@ export default function EinsatzplanPage() {
     
     // Eye filter - hide all non-"Offen" items when active, based on UI status (dropdown value)
     const verplantMatch = !hideVerplant || item.status === 'Offen';
+
+    // "Nicht zugeordnet" pill - empty Einsätze that still need a promotor
+    const unassignedMatch = !unassignedOnly || (item.status === 'Offen' && !item.promotorId);
     
     // Date filters
     let dateMatch = true;
@@ -2656,19 +2614,12 @@ export default function EinsatzplanPage() {
     // Calendar weeks filter
     else if (selectedWeeks.length > 0) {
       dateMatch = selectedWeeks.some(weekStr => {
-        // Extract date range from label "KW 36 (08.09-14.09)"
-        const match = weekStr.match(/\((\d{2})\.(\d{2})-(\d{2})\.(\d{2})\)/);
-        if (!match) {
+        const range = weekRangeFromLabel(weekStr);
+        if (!range) {
           console.warn('Failed to parse week string:', weekStr);
           return false;
         }
-        
-        const [, startDay, startMonth, endDay, endMonth] = match;
-        const currentYear = new Date().getFullYear();
-        const weekStart = `${currentYear}-${startMonth.padStart(2, '0')}-${startDay.padStart(2, '0')}`;
-        const weekEnd = `${currentYear}-${endMonth.padStart(2, '0')}-${endDay.padStart(2, '0')}`;
-        
-        const matches = item.date >= weekStart && item.date <= weekEnd;
+        const matches = item.date >= range.start && item.date <= range.end;
         
         // Debug logging removed for performance
         
@@ -2686,12 +2637,12 @@ export default function EinsatzplanPage() {
       }
     }
     
-    return regionMatch && plzMatch && promotorMatch && statusMatch && marketMatch && verplantMatch && dateMatch;
+    return regionMatch && plzMatch && promotorMatch && statusMatch && marketMatch && verplantMatch && unassignedMatch && dateMatch;
   }).sort((a, b) => {
     // Sort by date (nearest to farthest)
     return new Date(a.date).getTime() - new Date(b.date).getTime();
   });
-  }, [einsatzplanData, regionFilter, plzFilter, promotorFilter, statusFilter, marketFilter, hideVerplant, dateFilter, selectedWeeks, selectedDates, dateRange]);
+  }, [einsatzplanData, regionFilter, plzFilter, promotorFilter, statusFilter, marketFilter, hideVerplant, unassignedOnly, dateFilter, selectedWeeks, selectedDates, dateRange]);
 
   // Invite counts/names come with the Einsatzplan snapshot (one request for all
   // Einsätze instead of one per filter change). Refreshed after sending
@@ -2804,6 +2755,8 @@ export default function EinsatzplanPage() {
         special_status: r.special_status || null,
         market: r.location_text || '',
         matched_market_id: (r as any).matched_market_id || null,
+        // Name from the Excel import that is not linked to a promotor yet
+        import_name: (r as any).import_promotor_name_raw || null,
         early_start_reason: r.tracking_early_start_reason || null,
         minutes_early_start: r.tracking_minutes_early_start ?? null,
         early_end_reason: r.tracking_early_end_reason || null,
@@ -3086,9 +3039,7 @@ Import EP
                         <button
                           onClick={() => {
                             // Set to current week
-                            const currentWeek = getCurrentWeek();
-                            const weeks = generateCalendarWeeks();
-                            const currentWeekStr = weeks.find(w => w.startsWith(`KW ${currentWeek} `)) || weeks[0];
+                            const currentWeekStr = generateCalendarWeeks()[0];
                             setAuslastungKW(currentWeekStr);
                             setShowAuslastungModal(true);
                           }}
@@ -3205,16 +3156,16 @@ Import EP
                           )}
                           </div>
 
-                          {/* Matched filter pill */}
+                          {/* "Nicht zugeordnet" pill - Einsätze without a promotor */}
                           <button
-                            onClick={() => setMatchedOnly(prev => !prev)}
+                            onClick={() => setUnassignedOnly(prev => !prev)}
                             className={`px-3 py-1.5 rounded-full text-xs border transition-all duration-200 inline-flex items-center justify-center max-w-[140px] ${
-                              matchedOnly
+                              unassignedOnly
                                 ? 'bg-red-100 text-red-700 border-red-300 font-medium'
                                 : 'bg-white text-gray-500 border-gray-200 hover:bg-red-50'
                             }`}
-                            style={matchedOnly ? { transform: 'scale(1.05)' } : undefined}
-                            title="Nur Einsätze ohne zugeordneten Markt anzeigen"
+                            style={unassignedOnly ? { transform: 'scale(1.05)' } : undefined}
+                            title="Nur leere Einsätze anzeigen, für die noch kein Promotor eingeteilt ist"
                           >
                             <span className="truncate whitespace-nowrap block w-full">Nicht zugeordnet</span>
                           </button>
@@ -3570,7 +3521,7 @@ Import EP
                           setPromotorFilter("");
                           setStatusFilter("");
                           setMarketFilter("");
-                          setMatchedOnly(false);
+                          setUnassignedOnly(false);
                           setHideVerplant(false);
                           setSelectedWeeks([]);
                           setSelectedDates([]);
@@ -3726,7 +3677,7 @@ Import EP
                       )
                     ) : viewMode === 'days' ? (
                       /* Days View */
-                      <div key={`days-${selectedWeeks.join('-')}-${dateRange.start}-${dateRange.end}-${dateFilter}-${hideVerplant}`} className="grid grid-cols-4 gap-4">
+                      <div key={`days-${selectedWeeks.join('-')}-${dateRange.start}-${dateRange.end}-${dateFilter}-${hideVerplant}-${unassignedOnly}`} className="grid grid-cols-4 gap-4">
                         {generateDayCards().map((dayData) => {
                           // Green background when there are 0 "Offen" assignments and at least one assignment total
                           const noOpenAssignments = dayData.total > 0 && dayData.offen === 0;
@@ -3815,10 +3766,8 @@ Import EP
                       </div>
                     ) : (
                       /* List View */
-                      <div key={`list-${regionFilter}-${selectedWeeks.join('-')}-${dateRange.start}-${dateRange.end}-${dateFilter}-${plzFilter}-${promotorFilter}-${statusFilter}-${marketFilter}-${hideVerplant}-${matchedOnly}`} className="space-y-2 px-4 -mx-4">
+                      <div key={`list-${regionFilter}-${selectedWeeks.join('-')}-${dateRange.start}-${dateRange.end}-${dateFilter}-${plzFilter}-${promotorFilter}-${statusFilter}-${marketFilter}-${hideVerplant}-${unassignedOnly}`} className="space-y-2 px-4 -mx-4">
                         {filteredEinsatzplan
-                          // When active, show only assignments WITHOUT a matched market
-                          .filter(e => (!matchedOnly || !e.matched_market_id))
                           .map((einsatz) => {
                         const hasPromotor = ['Verplant', 'bestätigt', 'Krankenstand'].includes(einsatz.status);
                         const isUnplanned = !hasPromotor;
@@ -3882,7 +3831,29 @@ Import EP
                             <div className="flex items-center justify-between relative">
                               <div className="grid grid-cols-6 gap-4 flex-1 items-center">
                                 <div className="min-w-0">
-                                  <h4 className="text-sm font-medium text-gray-900">{getDisplayName(einsatz)}</h4>
+                                  {(() => {
+                                    // Vorab zugeteilt: invited but not answered, said yes but not confirmed,
+                                    // or named in the Excel import - shown until a promotor is planned.
+                                    const preAssigned = einsatz.promotorId || einsatz.status !== 'Offen' ? [] : [
+                                      ...(inviteDetails[einsatz.id]?.pending || []).map((name: string) => ({ name, hint: 'eingeladen' })),
+                                      ...(inviteDetails[einsatz.id]?.accepted || []).map((name: string) => ({ name, hint: 'zugesagt' })),
+                                      ...(einsatz.import_name ? [{ name: einsatz.import_name as string, hint: 'aus Import' }] : []),
+                                    ];
+                                    if (preAssigned.length === 0) {
+                                      return <h4 className="text-sm font-medium text-gray-900">{getDisplayName(einsatz)}</h4>;
+                                    }
+                                    const hints = Array.from(new Set(preAssigned.map(entry => entry.hint))).join(' / ');
+                                    return (
+                                      <div className="min-w-0" title="Vorab zugeteilt, noch nicht bestätigt">
+                                        <h4 className="text-sm font-medium text-amber-700 truncate">
+                                          {preAssigned.map(entry => entry.name).join(', ')}
+                                        </h4>
+                                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] leading-none text-amber-700 whitespace-nowrap">
+                                          vorgesehen · {hints}
+                                        </span>
+                                      </div>
+                                    );
+                                  })()}
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation();
