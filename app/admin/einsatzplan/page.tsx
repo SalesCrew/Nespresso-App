@@ -57,6 +57,7 @@ import InvitationInbox, { type InboxConfirmed } from "@/components/einsatzplan/I
 import ListMoreSentinel from "@/components/einsatzplan/ListMoreSentinel";
 import { readEinsatzplanCache, writeEinsatzplanCache } from "@/lib/einsatz/einsatzplanCache";
 import { loadEinsatzplanSnapshot } from "@/lib/einsatz/einsatzplanRanges";
+import { buildMarketFilterOptions, marketFilterKey, marketIdsByName } from "@/lib/einsatz/marketFilter";
 import type { InviteSummary } from "@/lib/einsatz/einsatzplanSnapshot";
 import { normalizeForMatch } from "@/lib/matchers/marketMatcher";
 
@@ -203,7 +204,6 @@ export default function EinsatzplanPage() {
   const [showStatusDropdown, setShowStatusDropdown] = useState(false);
   const [marketFilter, setMarketFilter] = useState("");
   const [showMarketDropdown, setShowMarketDropdown] = useState(false);
-  const [marketsList, setMarketsList] = useState<string[]>([]);
 
   const [showImportModal, setShowImportModal] = useState(false);
   const [importType, setImportType] = useState<EinsatzImportType>('roh');
@@ -393,6 +393,7 @@ export default function EinsatzplanPage() {
   const [showMarketMatchPopup, setShowMarketMatchPopup] = useState<string | null>(null); // assignmentId
   const [marketMatchSearch, setMarketMatchSearch] = useState("");
   const marketById = useMemo(() => new Map(marketsData.map((m: any) => [m.id, m])), [marketsData]);
+  const marketIdByName = useMemo(() => marketIdsByName(marketsData), [marketsData]);
   const marketMatchPopupRef = useRef<HTMLDivElement | null>(null);
   const [selectingMarketId, setSelectingMarketId] = useState<string | null>(null);
 
@@ -2606,8 +2607,8 @@ export default function EinsatzplanPage() {
     // Status filter
     const statusMatch = !statusFilter || item.status === statusFilter;
     
-    // Market filter - trim whitespace for comparison
-    const marketMatch = !marketFilter || (item.market || '').trim() === marketFilter.trim();
+    // Market filter - one entry per market (see lib/einsatz/marketFilter)
+    const marketMatch = !marketFilter || marketFilterKey(item, marketIdByName) === marketFilter;
     
     // Eye filter - hide all non-"Offen" items when active, based on UI status (dropdown value)
     const verplantMatch = !hideVerplant || item.status === 'Offen';
@@ -2653,7 +2654,16 @@ export default function EinsatzplanPage() {
     // Sort by date (nearest to farthest)
     return new Date(a.date).getTime() - new Date(b.date).getTime();
   });
-  }, [einsatzplanData, regionFilter, plzFilter, promotorFilter, statusFilter, marketFilter, hideVerplant, unassignedOnly, dateFilter, selectedWeeks, selectedDates, dateRange]);
+  }, [einsatzplanData, regionFilter, plzFilter, promotorFilter, statusFilter, marketFilter, marketIdByName, hideVerplant, unassignedOnly, dateFilter, selectedWeeks, selectedDates, dateRange]);
+
+  // "Market" filter options: one per market, named like in the Märkte list.
+  const marketFilterOptions = useMemo(
+    () => buildMarketFilterOptions(einsatzplanData, (id) => marketById.get(id)?.name, marketIdByName),
+    [einsatzplanData, marketById, marketIdByName],
+  );
+  const marketFilterLabel = marketFilter
+    ? marketFilterOptions.find((option) => option.key === marketFilter)?.label || 'Market'
+    : 'Market';
 
   // The list view renders the filtered Einsätze in parts of LIST_PAGE_SIZE
   // (the next part follows while scrolling, see ListMoreSentinel): a full year
@@ -2810,12 +2820,6 @@ export default function EinsatzplanPage() {
       mapped = mapped.map(item => finishedToday.has(item.id) ? { ...item, status: 'Beendet' } : item);
     }
     setEinsatzplanData(mapped);
-    const markets = new Set<string>();
-    rows.forEach((r: any) => {
-      const market = (r.location_text || '').trim();
-      if (market) markets.add(market);
-    });
-    setMarketsList(Array.from(markets).sort());
     applyInviteSummary(invites);
     einsatzplanLoadedRef.current = true;
   };
@@ -3330,7 +3334,7 @@ Import EP
                             }`}
                             style={marketFilter ? { transform: 'scale(1.05)' } : undefined}
                           >
-                            <span className="truncate whitespace-nowrap block" style={{ maxWidth: '6ch' }}>{marketFilter || 'Market'}</span>
+                            <span className="truncate whitespace-nowrap block" style={{ maxWidth: '6ch' }}>{marketFilterLabel}</span>
                           </button>
                           
                           {showMarketDropdown && (
@@ -3347,20 +3351,20 @@ Import EP
                                 >
                                   Alle Markets
                                 </button>
-                                {marketsList.map((market) => (
+                                {marketFilterOptions.map((market) => (
                                   <button
-                                    key={market}
+                                    key={market.key}
                                     onClick={() => {
-                                      setMarketFilter(market);
+                                      setMarketFilter(market.key);
                                       setShowMarketDropdown(false);
                                     }}
                                     className={`w-full text-left px-3 py-2 rounded text-xs transition-colors ${
-                                      marketFilter === market
+                                      marketFilter === market.key
                                         ? 'bg-gray-100 text-gray-700'
                                         : 'hover:bg-purple-100/50 text-gray-600'
                                     }`}
                                   >
-                                    {market}
+                                    {market.label}
                                   </button>
                                 ))}
                               </div>
