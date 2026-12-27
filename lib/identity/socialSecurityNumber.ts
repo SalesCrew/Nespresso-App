@@ -68,6 +68,11 @@ export function getSocialSecuritySerial(
   if (normalized.length === 10 && normalized.endsWith(birthSuffix)) {
     return normalized.slice(0, 4);
   }
+  // A serial that is still being typed (0-3 digits) is stored with the birth date
+  // already appended, so give back only the typed digits, not birth date digits.
+  if (digits.length < 10 && digits.endsWith(birthSuffix)) {
+    return digits.slice(0, digits.length - birthSuffix.length);
+  }
   if (digits.startsWith(birthSuffix)) return digits.slice(6, 10);
   return digits.slice(0, 4);
 }
